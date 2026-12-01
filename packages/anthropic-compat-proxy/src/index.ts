@@ -14,6 +14,7 @@
  */
 
 export { createAnthropicCompatProxy } from './server.js';
+export { createMissingReasoningItemRecoveryRule } from './missing-reasoning-recovery.js';
 export { recoverInlineAttachments, recoverOversizedMessage } from './oversized-attachments.js';
 export type { OversizedBody, RecoveredAttachment, AttachmentKeeper } from './oversized-attachments.js';
 export type { OversizedRequestRecovery } from './types.js';
@@ -64,6 +65,7 @@ export {
 export {
   createActiveStripTransform,
   createToolReferenceRecoveryRule,
+  createNativeMcpHistoryRecoveryRule,
   lowerToolReferencesFromBody,
   createDuplicateToolUseIdRecoveryRule,
   createEmptyAssistantMessageRecoveryRule,
@@ -72,6 +74,8 @@ export {
   createAnthropicContextManagementRecoveryRule,
   createEncryptedContentRecoveryRule,
   createResponsesReasoningContentRecoveryRule,
+  createResponsesToolAudioRecoveryRule,
+  stripResponsesToolAudioFromBody,
   createImageGenerationIdRecoveryRule,
   createResponsesItemIdPrefixRecoveryRule,
   createResponsesItemIdLengthRecoveryRule,
@@ -108,7 +112,6 @@ export {
 } from './xai-model-input.js';
 export { createVllmResponsesCompatibilityRule } from './vllm-responses-compatibility.js';
 export { createAnthropicEffortCompatibilityRule } from './anthropic-effort-compatibility.js';
-export { createVisionBridgeTransform } from './vision-bridge-transform.js';
 export { createThreadStripController } from './thread-strip-controller.js';
 export type { ThreadStripController } from './thread-strip-controller.js';
 export {

@@ -1,6 +1,6 @@
 /**
  * 群聊输入框：长粘贴复用伙伴对话的文本标签；发送正文仍为纯文本。
- * Enter 发送、Shift+Enter 换行，IME 组合中不发送
+ * 发送快捷键沿用聊天设置，Shift+Enter 换行，IME 组合中不发送
  * （DESIGN.md §14.3）。输入 `@` 弹出点名候选（useBotGroupMentionPicker，主群与话题回复同一套）。
  *
  * 发送时以正文重新解析点名（见 botGroupMentions.ts），clientId 作为幂等键：同一段
@@ -8,9 +8,7 @@
  * 中输入框为空时，发送按钮变成停止；有文字时照常发送——插话本身就会作废当前一轮
  * （docs/product-rules/bot-group-chat.md §4.4）。
  *
- * 「+」菜单里的「安排分工」（§7.2）给输入框加上「分工」标签：带标签发出的消息一定交给
- * 负责人出安排（`division: true`），发出后标签清掉。安排进行中或等继续时不能再安排新的，
- * 菜单项置灰并说明原因。占位文字跟随未结束的安排，告诉用户这时说的话会交给谁。
+ * 只有旧版发件箱的失败消息可能带分工标签，恢复草稿时保留原请求。
  *
  * 「引用回复」（§10）：页面持有当前群的待发引用，输入框上方显示紧凑的引用块，× 或 Esc
  * 只取消引用、不动正文。引用随发送一起交给 main（只带消息 id，摘要由 main 从服务器读），
@@ -37,6 +35,8 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
   useMemo,
   useRef,
   useState,
@@ -44,7 +44,7 @@ import {
   type ClipboardEvent,
   type KeyboardEvent,
 } from 'react';
-import { Mic, Paperclip, Plus, Users, X } from 'lucide-react';
+import { Paperclip, Plus, Users, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { AttachmentRejectionStrip, ThumbnailStrip } from '@/components/new-chat/ComposerAttachments';
@@ -61,6 +61,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { getDataOwnerGeneration, isDataOwnerGenerationCurrent } from '@/contexts/dataOwnerGeneration';
 import { MENU_ITEM_CLASS } from '@/features/cc-agent/sidebar/menuStyles';
 import type { UseAttachmentsReturn } from '@/hooks/useAttachments';
+import { resolveComposerEnterIntent, useComposerSendShortcutPreference } from '@/hooks/useComposerSendShortcutPreference';
 import {
   areAttachedFileSnapshotsEqual,
   captureDraftDiscardToken,
@@ -106,7 +107,6 @@ import { chatErrorKey } from './chatError';
 import {
   botGroupErrorKey,
   isActiveBotGroupMember,
-  isBotGroupDivisionBlocked,
   type BotGroupComposerPlanState,
 } from './botGroupPresentation';
 import { botGroupApi } from './botGroupStore';
@@ -116,13 +116,22 @@ import {
   useBotGroupThreadReplyAttempt, type BotGroupThreadReplyAttempt,
 } from './botGroupThreadReplies';
 import { GroupMaskIndicator } from './GroupMaskControls';
-import { useGroupMask } from './groupMaskPresentation';
+import { useGroupMaskControls } from './groupMaskPresentation';
+import {
+  mergeBotGroupMentionRecency,
+  type BotGroupMentionRecency,
+} from '@cindy/maker-shared/botGroupPresentation';
+import {
+  recordBotGroupMentionedTargets,
+  useBotGroupMentionRecency,
+} from './botGroupMentionRecency';
 import { useBotGroupMentionPicker } from './useBotGroupMentionPicker';
 import { useBotGroupVoiceInput } from './useBotGroupVoiceInput';
-import { VoiceInputStatusNotice } from '@/voice-input/VoiceInputStatusNotice';
+import { FieldVoiceInputNotice } from '@/voice-input/FieldVoiceInputNotice';
+import { VoiceInputButton } from '@/voice-input/VoiceInputButton';
 import { isVoiceInputShortcutMatch } from '@/voice-input/shortcut';
 import { getVoiceInputSettings } from '@/hooks/useVoiceInputSettings';
-import type { BotGroupInitialPaste, BotGroupTextInput } from './botGroupTextInput';
+import { botGroupInputElement, type BotGroupInitialPaste, type BotGroupTextInput } from './botGroupTextInput';
 import { isLongPasteText } from '@/components/new-chat/longPasteText';
 
 const BotGroupTextEditor = lazy(() => import('./BotGroupTextEditor').then(module => ({ default: module.BotGroupTextEditor })));
@@ -186,9 +195,15 @@ const NO_ATTACHMENTS: BotGroupComposerAttachments = {
   clearFiles: () => undefined,
 } as unknown as BotGroupComposerAttachments;
 
+export interface BotGroupComposerHandle {
+  mentionReplyAuthor(authorId: string | null): void;
+}
+
 export function BotGroupComposer({
+  ref,
   groupId,
   mode = 'group',
+  assistantEnabled,
   conversationKind,
   draftKey,
   members,
@@ -197,7 +212,9 @@ export function BotGroupComposer({
   disabled = false,
   planState = null,
   divisionSteps = false,
+  allowMentionAll = true,
   allowMentionAllBots = false,
+  recentMentionedAt,
   attachments: attachmentState = NO_ATTACHMENTS,
   attachmentScope = '',
   dragOver = false,
@@ -210,8 +227,11 @@ export function BotGroupComposer({
   onSent,
   onSending,
   footerStart,
+  aboveCard,
 }: {
+  ref?: Ref<BotGroupComposerHandle>;
   groupId: string;
+  assistantEnabled?: boolean;
   conversationKind?: 'direct';
   /** `thread`: a 话题's reply box (attachments, without 分工 or quotes). */
   mode?: 'group' | 'thread';
@@ -226,7 +246,10 @@ export function BotGroupComposer({
   planState?: BotGroupComposerPlanState | null;
   /** Server groups: a 分工 that writes out who does what starts as written; otherwise the organizer arranges it (§7.0). */
   divisionSteps?: boolean;
+  allowMentionAll?: boolean;
   allowMentionAllBots?: boolean;
+  /** Optional message-derived recency seed for the `@` picker, merged with local persisted recency. */
+  recentMentionedAt?: BotGroupMentionRecency | null;
   attachments?: BotGroupComposerAttachments;
   /** Scope for writing annotated images before send (see botGroupAttachmentScope). */
   attachmentScope?: string;
@@ -248,11 +271,14 @@ export function BotGroupComposer({
   /** Main-group send was queued; keep the timeline at the bottom. */
   onSending?: () => void;
   footerStart?: (sending: boolean) => ReactNode;
+  /** A request waiting on this person, docked above the input like a permission request. */
+  aboveCard?: ReactNode;
 }) {
   const { t } = useTranslation();
+  const { preference: sendShortcutPreference } = useComposerSendShortcutPreference();
   const thread = mode === 'thread';
   const threadAttempt = useBotGroupThreadReplyAttempt(thread ? draftKey : null);
-  const groupMask = useGroupMask(groupId);
+  const groupMask = useGroupMaskControls(groupId);
   const [{ text, richText, initialPaste, foldRestoredValue }, setInput] = useState(() => {
     const text = threadAttempt?.sending ? '' : botGroupDraftText(getDraft(draftKey)?.text);
     const folded = isLongPasteText(text);
@@ -276,7 +302,8 @@ export function BotGroupComposer({
   const [division, setDivision] = useState(false);
   const divisionRef = useRef(division);
   divisionRef.current = division;
-  const savedEdit = thread ? undefined : getDraft(draftKey)?.botGroupEdit;
+  const savedDraft = thread ? undefined : getDraft(draftKey);
+  const savedEdit = savedDraft?.botGroupEdit;
   const groupAttemptRef = useRef<{ clientId: string; signature: string; enqueueOperationId?: string;
     editSource?: { groupId: string; clientId: string; revision: number } } | null>(
       savedEdit?.source.groupId === groupId
@@ -302,27 +329,31 @@ export function BotGroupComposer({
   // The registered outbox handle survives renders; consult current ownership,
   // including previews that have not yet been committed into textRef.
   const ownsVoiceDraft = voice.ownsDraft;
+  const persistedMentionRecency = useBotGroupMentionRecency(groupId);
+  const effectiveMentionRecency = useMemo(
+    () => mergeBotGroupMentionRecency(persistedMentionRecency, recentMentionedAt),
+    [persistedMentionRecency, recentMentionedAt],
+  );
   // Same @ picker in the group and in a 话题; the 话题 also resolves the server's aliases.
   const mention = useBotGroupMentionPicker({
     text,
-    disabled: disabled || voice.isBusy,
+    initialTracked: savedDraft?.botGroupMentions,
+    disabled: disabled || sending || voice.isBusy,
     onTextChange: (value) => {
       // A 话题 reply is a new attempt as soon as its text changes (even if typed back the same).
       if (thread && threadAttempt && threadAttempt.text !== value.trim()) setBotGroupThreadReplyAttempt(draftKey, null);
       setText(value);
     },
     members,
+    assistantEnabled,
+    conversationKind,
     textareaRef,
     allLabels: thread ? threadAllLabels : undefined,
+    allowMentionAll,
     allowMentionAllBots,
+    recentMentionedAt: effectiveMentionRecency,
   });
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  useEffect(() => {
-    if (!voice.isListening) return;
-    setRecordingSeconds(0);
-    const timer = window.setInterval(() => setRecordingSeconds(seconds => seconds + 1), 1000);
-    return () => window.clearInterval(timer);
-  }, [voice.isListening]);
+  useImperativeHandle(ref, () => ({ mentionReplyAuthor: mention.mentionReplyAuthor }));
   const attachmentsRef = useRef(attachmentState.attachments);
   attachmentsRef.current = attachmentState.attachments;
   const quoteRef = useRef(quote?.view ?? null);
@@ -357,7 +388,6 @@ export function BotGroupComposer({
   const canSend =
     !disabled && !voice.isBusy && (trimmed.length > 0 || attachmentCount > 0) && !tooLong && !tooManyAttachments && hasMembers;
   const showStop = !voice.isBusy && !thread && canStop && running && trimmed.length === 0 && attachmentCount === 0;
-  const divisionBlocked = isBotGroupDivisionBlocked(planState);
 
   // Picking 引用回复 brings the caret here, ready to type the reply; picking the same message
   // again (after clicking elsewhere) does too, since each pick is a new quote.
@@ -367,13 +397,16 @@ export function BotGroupComposer({
 
   // Keep the unsent text with the group (or 话题), like a task's composer draft.
   const discardTokenRef = useRef(captureDraftDiscardToken(draftKey));
-  const persistDraft = useRef((value: string) => {
+  const trackedRef = useRef(mention.tracked);
+  trackedRef.current = mention.tracked;
+  const persistDraft = useRef((value: string, tracked = trackedRef.current) => {
     if (!isDraftDiscardTokenCurrent(discardTokenRef.current)) return;
     const existing = getDraft(draftKey);
     if (!existing && !value) return;
     saveDraft(
       draftKey,
       { ...existing, attachments: existing?.attachments ?? [], text: value ? botGroupDraftDoc(value) : null,
+        botGroupMentions: !thread && value && tracked.length ? tracked : undefined,
         botGroupEdit: groupAttemptRef.current?.editSource
           ? { source: groupAttemptRef.current.editSource, signature: groupAttemptRef.current.signature,
               clientId: groupAttemptRef.current.clientId, enqueueOperationId: groupAttemptRef.current.enqueueOperationId } : undefined },
@@ -391,7 +424,7 @@ export function BotGroupComposer({
   useEffect(() => {
     const timer = window.setTimeout(() => persistDraft(text), DRAFT_SAVE_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [persistDraft, text]);
+  }, [persistDraft, text, mention.tracked]);
   useEffect(() => () => persistDraft(textRef.current), [persistDraft]);
 
   // Auto-grow; the CSS max height caps it and turns on scrolling. A width change (window
@@ -458,6 +491,7 @@ export function BotGroupComposer({
       });
       if (!isDataOwnerGenerationCurrent(owner) || !isDraftDiscardTokenCurrent(discardTokenRef.current)) return;
       if (!result.ok) { fail(chatErrorKey(result.errorCode)); return; }
+      if (mentions.botIds.length > 0) recordBotGroupMentionedTargets(groupId, mentions.botIds);
       // A file added by an earlier asynchronous picker while sending stays in the next draft.
       const sentFiles = new Map(files.map(file => [file.id, file]));
       const keepFile = (file: AttachedFile) => {
@@ -522,7 +556,7 @@ export function BotGroupComposer({
             onQuoteChangeRef.current?.(entry.quote);
           }
           if (entry.files.length > 0) attachmentsRef.current = restoreAttachmentsRef.current(entry.files);
-          persistDraft(entry.draft);
+          persistDraft(entry.draft, [...entry.tracked]);
           return true;
         },
         notifyFailed: (errorKey) => toast.error(tRef.current(errorKey)),
@@ -651,12 +685,19 @@ export function BotGroupComposer({
     if (handled) { event.preventDefault(); return; }
     if (sending || voice.isBusy) return;
     const pasted = event.clipboardData.getData('text/plain');
-    if (!richText && isLongPasteText(pasted)) {
+    const start = textareaRef.current?.selectionStart ?? text.length;
+    const end = textareaRef.current?.selectionEnd ?? start;
+    const folds = !richText && isLongPasteText(pasted);
+    const next = text.slice(0, start) + pasted + text.slice(end);
+    // A 话题 reply is capped: a paste past the cap is refused (folded or rich-text paste) or cut
+    // (the plain field's maxLength). Say why, as dictation does, instead of nothing happening.
+    // The plain field stores a pasted CRLF as one character, so it is measured that way.
+    const measured = richText || folds ? next.length : pasted.replace(/\r\n?/g, '\n').length + next.length - pasted.length;
+    const overLimit = thread && measured > BOT_GROUP_MESSAGE_MAX_CHARS;
+    if (overLimit) toast.warning(t('bots.groupChat.composer.tooLong', { max: BOT_GROUP_MESSAGE_MAX_CHARS }));
+    if (folds) {
       event.preventDefault();
-      const start = textareaRef.current?.selectionStart ?? text.length;
-      const end = textareaRef.current?.selectionEnd ?? start;
-      const next = text.slice(0, start) + pasted + text.slice(end);
-      if (thread && next.length > BOT_GROUP_MESSAGE_MAX_CHARS) return;
+      if (overLimit) return;
       setInput(current => ({
         ...current,
         richText: true,
@@ -695,10 +736,6 @@ export function BotGroupComposer({
     ? t('bots.groupChat.composer.stop')
     : thread ? t('bots.groupChat.server.sendReply') : t('bots.send');
   const moreLabel = t('bots.groupChat.composer.more');
-  const voiceLabel = t(voice.isListening ? 'newChat.chatInput.voiceInput.stop'
-    : voice.state === 'refining' ? 'newChat.chatInput.voiceInput.refining'
-      : voice.state === 'submitting' ? 'voiceInputOverlay.status.submitting'
-        : 'newChat.chatInput.voiceInput.start');
   const removeDivisionLabel = t('bots.groupChat.composer.removeDivision');
   const placeholder = thread
     ? t('bots.groupChat.server.replyPlaceholder')
@@ -717,7 +754,7 @@ export function BotGroupComposer({
   const noop = () => undefined;
 
   const handleInputKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (isComposingKey(event)) return;
+    if (isComposingKey(event) || mention.composingRef.current) return;
     // The native shortcut owns its gesture, even when configured as Enter.
     if (isVoiceInputShortcutMatch(event.nativeEvent, getVoiceInputSettings().shortcut)) {
       event.preventDefault();
@@ -741,7 +778,16 @@ export function BotGroupComposer({
       onQuoteChange(null);
       return;
     }
-    if (event.key === 'Enter' && !event.shiftKey) {
+    const enterIntent = resolveComposerEnterIntent(event.nativeEvent, sendShortcutPreference, {
+      // Group delivery already owns interruption; it has no separate queue/steer shortcut.
+      turnRunning: false,
+      platform: window.electronAPI?.platform,
+    });
+    if (enterIntent === 'ignore') {
+      event.preventDefault();
+      return;
+    }
+    if (enterIntent === 'queue') {
       event.preventDefault();
       void send();
       return;
@@ -754,25 +800,35 @@ export function BotGroupComposer({
   };
 
   return (
-    <div data-bot-group-composer className={cn(BOT_GROUP_COMPOSER_DOCK, thread && 'px-4')}>
+    <div data-bot-group-composer className={cn(BOT_GROUP_COMPOSER_DOCK, thread && 'px-4')}
+      onCompositionStartCapture={event => {
+        if (event.target === botGroupInputElement(textareaRef.current)) mention.composingRef.current = true;
+      }}
+      onCompositionEndCapture={event => {
+        if (event.target === botGroupInputElement(textareaRef.current)) mention.composingRef.current = false;
+      }}>
       <div className={cn(BOT_GROUP_COMPOSER_COLUMN, thread && 'max-w-none')}>
         {error ? <p role="alert" className="mb-2 text-13 text-[var(--error-fg)]">{error}</p> : null}
-        {voice.lastError ? <VoiceInputStatusNotice message={voice.lastError} className="mb-2" /> : null}
+        <FieldVoiceInputNotice
+          {...voice.noticeProps}
+          className="mb-2"
+        />
         {/* Same floating slot above the card as a task's composer: files that did not attach. */}
         {attachmentState.rejections.length > 0 ? (
-          <div className="pointer-events-none absolute bottom-full left-0 right-0 z-20 mb-2 flex flex-col items-center gap-1 px-3">
+          <div className="pointer-events-none absolute bottom-full left-0 right-0 z-page-float mb-2 flex flex-col items-center gap-1 px-3">
             <AttachmentRejectionStrip
               rejections={attachmentState.rejections}
               onDismiss={attachmentState.dismissRejection}
             />
           </div>
         ) : null}
+        {aboveCard}
         {mention.list}
         <ComposerCard className={cn(COMPOSER_CONTENT_CLASS, 'gap-2')}>
           {dragOver ? (
             <div
               data-testid="bot-group-drop-hint"
-              className="pointer-events-none absolute inset-0 z-10 rounded-[12px]"
+              className="pointer-events-none absolute inset-0 z-raised rounded-xl"
               style={{
                 backgroundColor: 'var(--drop-overlay-bg)',
                 border: '2px dashed var(--drop-overlay-border)',
@@ -898,63 +954,30 @@ export function BotGroupComposer({
                       {t('extraDirs.addFiles')}
                     </span>
                   </DropdownMenuItem>
-                  {!thread && conversationKind !== 'direct' && <DropdownMenuItem
-                    disabled={divisionBlocked}
-                    className={cn(MENU_ITEM_CLASS, 'h-auto items-start gap-2.5 py-2')}
-                    onSelect={() => {
-                      focusInputOnMenuCloseRef.current = true;
-                      setDivision(true);
-                    }}
-                  >
-                    <Users size={16} aria-hidden className="mt-0.5 shrink-0 text-[var(--text-secondary)]" />
-                    <span className="flex min-w-0 flex-col gap-0.5">
-                      <span>
-                        {t('bots.groupChat.composer.division')}
-                      </span>
-                      <span className="text-12 leading-[1.33] text-[var(--cmd-palette-item-meta)]">
-                        {t(
-                          divisionBlocked
-                            ? 'bots.groupChat.composer.divisionBusy'
-                            : divisionSteps ? 'bots.groupChat.composer.divisionDescriptionSteps' : 'bots.groupChat.composer.divisionDescription',
-                        )}
-                      </span>
-                    </span>
-                  </DropdownMenuItem>}
                 </DropdownMenuContent>
               </DropdownMenu>
               {footerStart?.(sending)}
-              {!thread && conversationKind !== 'direct' && <GroupMaskIndicator groupId={groupId} onTakeOver={() => textareaRef.current?.focus()} />}
+              {groupMask && !thread && conversationKind !== 'direct' && <GroupMaskIndicator groupId={groupId} onTakeOver={() => textareaRef.current?.focus()} />}
               <span className="min-w-0 truncate text-12 text-[var(--text-tertiary)]" aria-live="polite">
                 {hint}
               </span>
             </div>
             {/* A mouse click must not move the caret out of the input (the button disables itself right after). */}
             <span className="inline-flex items-center gap-1 rounded-full" onMouseDown={keepBotGroupComposerInputFocus(textareaRef)}>
-              <Tip text={voice.shortcutLabel ? `${voiceLabel} · ${voice.shortcutLabel}` : voiceLabel}>
-                <button
-                  type="button"
-                  aria-label={voiceLabel}
-                  aria-pressed={voice.isListening}
-                  disabled={disabled || sending || (voice.isBusy && !voice.isListening)}
-                  onClick={() => {
-                    textareaRef.current?.focus();
-                    if (voice.isListening) void voice.stop(); else voice.start();
-                  }}
-                  className={cn(
-                    'flex h-[30px] min-w-[30px] shrink-0 items-center justify-center rounded-full border border-[var(--border-default)] bg-[var(--composer-pill-bg)] text-[var(--text-secondary)] outline-none transition-colors hover:bg-[var(--model-trigger-hover)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-60',
-                    voice.isListening && 'bg-[var(--surface-chip)] hover:bg-[var(--surface-chip)]',
-                  )}
-                >
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center" aria-hidden>
-                    {voice.isBusy && !voice.isCaptureReady ? <Spinner size={15} />
-                      : voice.isListening ? <span className="h-2 w-2 animate-pulse rounded-full bg-[var(--settings-badge-error)] motion-reduce:animate-none" />
-                        : <Mic size={15} />}
-                  </span>
-                  {voice.isListening ? <span className="pr-3 text-12 tabular-nums" aria-hidden>
-                    {Math.floor(recordingSeconds / 60)}:{String(recordingSeconds % 60).padStart(2, '0')}
-                  </span> : null}
-                </button>
-              </Tip>
+              <VoiceInputButton
+                samplesRef={voice.samplesRef}
+                state={voice.state}
+                disabled={disabled || sending}
+                shortcutLabel={voice.shortcutLabel}
+                emptyComposer={!voice.displayText.trim()}
+                onStart={() => {
+                  textareaRef.current?.focus();
+                  return voice.start();
+                }}
+                onStop={() => {
+                  void voice.stop();
+                }}
+              />
               <Tip text={actionLabel}>
                 <SendButton
                   disabled={showStop ? stopping : sending || !canSend}

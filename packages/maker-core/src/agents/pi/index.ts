@@ -29,6 +29,7 @@ import { canonicalSkillPath, snapshotDisabledSkillLaunch, currentDisabledSkillLa
  */
 
 import { LIBRARY_READ_ROOT, libraryNativeReadContext } from '../shared/library-native-read.js';
+import { completedPiResponsesMessage, type PiResponsesCompletion } from './responses-completion.js';
 import { piCacheRouteKey, type PiCacheCompatibility } from './cache-compatibility.js';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,6 +84,7 @@ import {
   PiManagedPackageMutationFailedError,
   projectPiPackageCommandDiagnostic,
   PiNativeProviderProxyNotReadyError,
+  PiByomRouteAbsentError,
   TurnDispatchRejectedError,
   TurnDispatchUnconfirmedError,
   TurnPermissionPolicyUnsupportedError,
@@ -114,7 +116,7 @@ import {
   CINDY_PI_TEXT_ONLY_READY_PREFIX,
   CINDY_PI_TEXT_ONLY_CLOSED_PREFIX,
   CINDY_PI_REQUEST_DIAGNOSTICS_PREFIX,
-  CINDY_PI_VISION_USAGE_PREFIX,
+  CINDY_PI_RESPONSES_COMPLETION_PREFIX,
   projectPiRequestDiagnostics,
   CINDY_BRIDGE_EXTENSION_SOURCE } from './cindy-bridge-source.js';
 import { nativeProviderAdapterAliases } from './native-provider-adapter-source.js';
@@ -141,7 +143,6 @@ import {
   listPiSubagentRunDirectoryIds,
   listPiSubagentRuns,
   scanPiSubagentRuns,
-  readPiSubagentVisionUsage,
   PI_SUBAGENT_ACTIVE_POLL_MS,
   PI_SUBAGENT_IDLE_POLL_MS,
   piSubagentRunRoot,
@@ -171,6 +172,7 @@ import {
   isSystemPermissionDenialReason,
   formatPermissionDenial,
   resolveAutoReviewDecision,
+  sameAutoReviewAuthority,
   withAutoReviewContext,
   toolAutoReviewAction,
   type AutoReviewDecision,
@@ -218,6 +220,7 @@ import {
   buildReviewReadGrants } from '../shared/review-read-scope.js';
 import { resolveAgentCredentialMode } from '../credential-mode.js';
 import { PI_RPC_OVERSIZED_FRAME_ERROR, PiRpcProcess, type PiRpcEvent } from './rpc-client.js';
+import { piUpstreamStatus } from './upstream-status.js';
 import { createPiStdioTransport, type PiTransport } from './transport.js';
 import type { PiRemoteFileOps } from '../base-agent.js';
 import {
@@ -285,6 +288,7 @@ import {
   normalizePiSessionTree,
   piRetryBranch,
   piContextTokensFromTree,
+  rawPiSessionTreeLeafId,
   userDraftTextFromPiEntry,
 } from './session-tree.js';
 import type { PiRuntimeCapabilityManifest } from '../../types/pi-runtime-capabilities.js';
@@ -557,13 +561,36 @@ function oneLineDescription(text: string, maxLen: number): string {
   return line.length > maxLen ? line.slice(0, maxLen - 1) + '…' : line;
 }
 
+// A copy of Windows process.env loses case-insensitive lookup. When spellings
+// collide, Node passes the first in lexical order to the child. Keep all bypasses.
+function normalizeWindowsProxyEnv(env: NodeJS.ProcessEnv): void {
+  const keys = Object.keys(env).filter(key => /^(?:https?|all|no)_proxy$/i.test(key)).sort();
+  for (const key of keys) {
+    const name = key.toUpperCase();
+    if (name === key) continue;
+    if (name === 'NO_PROXY') {
+      env.NO_PROXY = [env.NO_PROXY, env[key]].filter(Boolean).join(',');
+    } else {
+      env[name] ??= env[key];
+    }
+    delete env[key];
+  }
+}
+
+function loopbackProviderHosts(providers: readonly PiNativeProviderSpec[]): string[] {
+  return providers.flatMap(provider => [provider.baseUrl,
+    ...provider.models.map(model => model.baseUrl ?? provider.baseUrl)])
+    .filter(isLoopbackOnlyBaseUrl)
+    .map(baseUrl => new URL(baseUrl).hostname.replace(/^\[|\]$/g, ''));
+}
+
 /**
  * NO_PROXY 兜底:pi 的模型请求打的是 Cindy 本地 compat proxy(loopback),bridge 的
  * MCP fetch 也是 localhost —— 用户设了全局 HTTP_PROXY 时这些请求不能进代理隧道。
  * 合并用户已有 NO_PROXY,同时吞并小写 no_proxy 并删除,防止大小写双份互相覆盖
  * (与 codex/env-builder.ts 同一策略)。
  */
-function mergeLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
+function mergeLoopbackNoProxy(env: NodeJS.ProcessEnv, providers: readonly PiNativeProviderSpec[] = []): void {
   const existing = [env.NO_PROXY, env.no_proxy]
     .filter((v): v is string => typeof v === 'string')
     .flatMap((s) => s.split(','))
@@ -571,7 +598,11 @@ function mergeLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
     .filter(Boolean);
   // NO_PROXY 使用裸 IPv6 地址，避免 [::1] 使 Python httpx 初始化失败（#7632）。
   // Bun 对裸 ::1 的匹配不一致；MCP bridge 对已校验的回环 URL 使用独立直连。
-  env.NO_PROXY = Array.from(new Set([...existing, '127.0.0.1', 'localhost', '::1'])).join(',');
+  // The remote probe uses direct HTTP. Keep every configured loopback BYOM
+  // host direct in Pi too, including catalog routes selected later. Do not
+  // bypass an entire subnet or change how non-loopback providers use the proxy.
+  const providerHosts = loopbackProviderHosts(providers);
+  env.NO_PROXY = Array.from(new Set([...existing, '127.0.0.1', 'localhost', '::1', ...providerHosts])).join(',');
   delete env.no_proxy;
 }
 
@@ -876,7 +907,7 @@ function scheduleStaleLocalConfigHomeSweep(
 }
 
 /** cindy Effort → pi thinking level(pi 无 ultra)。思考开关走 setThinkingEnabled / thinkingEnabled。 */
-function effortToPiThinkingLevel(effort: Effort): string {
+function effortToPiThinkingLevel(effort: Effort): Exclude<Effort, 'ultra'> {
   return effort === 'ultra' ? 'max' : effort;
 }
 
@@ -898,13 +929,18 @@ function gatewayThinkingLevelMap(
   if (supported.size === 0) {
     return bundled && Object.keys(bundled).length > 0 ? { ...bundled } : undefined;
   }
-  return Object.fromEntries(
-    PI_THINKING_LEVEL_MAP_KEYS.map((level) => {
-      if (!supported.has(level)) return [level, null];
-      const bundledValue = bundled?.[level];
-      return [level, typeof bundledValue === 'string' ? bundledValue : level];
-    }),
-  );
+  return {
+    // Off is a separate capability, not an effort. Pi treats a missing off as
+    // supported, so dropping explicit null can produce an invalid budget=0.
+    ...(bundled?.off !== undefined ? { off: bundled.off } : {}),
+    ...Object.fromEntries(
+      PI_THINKING_LEVEL_MAP_KEYS.map((level) => {
+        if (!supported.has(level)) return [level, null];
+        const bundledValue = bundled?.[level];
+        return [level, typeof bundledValue === 'string' ? bundledValue : level];
+      }),
+    ),
+  };
 }
 
 /**
@@ -939,10 +975,21 @@ export function pickSupportedEffort(
   return null;
 }
 
-/** 从本次启动写入 models.json 的 native model 快照提取可用 effort。 */
+/**
+ * 从本次启动写入 models.json 的 native model 快照提取可用 effort。
+ *
+ * 快照在这里翻译回 **Cindy 档位空间**：Pi 没有 ultra，能落 `max` 的 native 模型就是
+ * Cindy 的 ultra（见 `effortToPiThinkingLevel`），所以补一个 ultra 让调用方直接
+ * `includes` 判断即可。
+ *
+ * 这层别名只对 native 快照成立：网关快照是 Server/XD 下放的 Cindy efforts，本身就是
+ * 权威能力表，只声明 `max` 不声明 `ultra` 的模型不得被当成支持 ultra——否则恢复/收敛
+ * 会下发 `max` 却把 `mutableEffort` 记成 ultra，`getEffort()` 报出目标并不支持的档位。
+ */
 function startupEffortsOfNativeModel(model: PiNativeModelSpec | undefined): readonly Effort[] | undefined {
   if (!model) return undefined;
-  return piSupportedEfforts(model);
+  const efforts = piSupportedEfforts(model);
+  return efforts.includes('max') ? [...efforts, 'ultra'] : efforts;
 }
 
 /**
@@ -2515,7 +2562,14 @@ export class PiAgent extends BaseAgent {
           input: m.input ?? ['text', 'image'],
           contextWindow,
           maxTokens: m.maxTokens && m.maxTokens > 0 ? m.maxTokens : piMaxTokensFallback(contextWindow),
-          ...(m.cost ? { cost: structuredClone(m.cost) } : {}),
+          // Pi prices every finished turn through `calculateCost`, which reads
+          // `model.cost.tiers` without a guard, and pi-harness.md §5 makes the host
+          // catalog the only source of rates with "缺省按 0". So every row carries a
+          // cost block: a custom provider without a price sheet is written as zero,
+          // never omitted.
+          cost: m.cost
+            ? structuredClone(m.cost)
+            : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           ...(Object.keys(compat).length > 0 ? { compat: structuredClone(compat) } : {}),
           ...(m.samplingParams ? { samplingParams: structuredClone(m.samplingParams) } : {}),
         };
@@ -2866,19 +2920,44 @@ export class PiAgent extends BaseAgent {
       return !native || !native.models.some((candidate) => candidate.id === nativeModel);
     };
     if (explicitByomUnresolvable(opts.providerId, opts.model, nativeResolveFailed)) {
-      throw new Error(
-        `pi: BYOM provider '${opts.providerId}' cannot serve model '${opts.model}'` +
-          `${nativeResolveFailed
-            ? ' (native provider resolution failed)'
-            : ' (provider absent, or it no longer offers this model)'}; ` +
-          'refusing to fall back to the Cindy gateway (would send prompts to the wrong endpoint).',
-      );
+      const message = `pi: BYOM provider '${opts.providerId}' cannot serve model '${opts.model}'` +
+        `${nativeResolveFailed
+          ? ' (native provider resolution failed)'
+          : ' (provider absent, or it no longer offers this model)'}; ` +
+        'refusing to fall back to the Cindy gateway (would send prompts to the wrong endpoint).';
+      if (!nativeResolveFailed && resolvePiNativeProviders && !nativeProviderForSource(opts.providerId)) {
+        throw new PiByomRouteAbsentError(opts.providerId, message);
+      }
+      throw new Error(message);
     }
     const initialProvider = resolveProviderForModel(opts.model, opts.providerId);
-    // 轮 42 P2(codex-connector):远端 Pi 会话 + baseUrl 指向本机 loopback 的 BYOM
-    // provider 必须拒绝 —— 远端 pi 进程在 SSH 主机上连 localhost 连的是**远端
-    // 自己**, 用户本机的 Ollama 等服务不可达, 首回合必然失败/错配(甚至连到远端
-    // 无关服务)。与订阅 provider 拒绝同款 fail-fast, 引导换网关或远端可达的 BYOM。
+    // Loopback is interpreted on the execution host. Shared-loopback topologies can reach
+    // the configured endpoint, so require a host-side probe rather than rejecting its name.
+    // Only hostProxyForward authorizes forwarding to Desktop; never infer that ownership
+    // from probe success or failure. A failed/unsupported probe keeps the old fail-closed gate.
+    const assertRemoteNativeProviderReachable = async (runtimeProviderId: string, model: string): Promise<void> => {
+      if (!opts.remoteHostId) return;
+      const native = nativeProviderById.get(runtimeProviderId);
+      if (!native || native.hostProxyForward) return;
+      // Match the model entry serialized to models.json, including public-id
+      // aliases and per-model endpoints, rather than probing the unused default.
+      const nativeModelId = resolveNativeModelId(runtimeProviderId, model);
+      const baseUrl = native.models.find(candidate => candidate.id === nativeModelId)?.baseUrl ?? native.baseUrl;
+      if (!isLoopbackOnlyBaseUrl(baseUrl)) return;
+      let reachable = false;
+      try {
+        reachable = await this.deps.probeRemotePiProviderEndpoint?.(opts.remoteHostId, baseUrl) === true;
+      } catch {
+        // Probe errors may contain endpoint credentials or remote command output.
+      }
+      if (!reachable) {
+        throw new Error(
+          `[REMOTE_LOCAL_ONLY_PROVIDER] pi: BYOM provider '${resolveSourceProvider(runtimeProviderId)}' ` +
+            'loopback endpoint could not be reached from the SSH host; ' +
+            'check the service on that host or use an endpoint reachable from it.',
+        );
+      }
+    };
     // 同时校验显式 providerId 与 legacy/default 路由 resolve 出的 native provider
     // (providerId 未持久化时 resolveProviderForModel 也能选出 BYOM)。
     if (opts.remoteHostId) {
@@ -2891,14 +2970,7 @@ export class PiAgent extends BaseAgent {
         candidateRuntimeIds.add(initialProvider);
       }
       for (const runtimeProviderId of candidateRuntimeIds) {
-        const loopbackNative = nativeProviderById.get(runtimeProviderId);
-        if (loopbackNative && isLoopbackOnlyBaseUrl(loopbackNative.baseUrl) && !loopbackNative.hostProxyForward) {
-          throw new Error(
-            `[REMOTE_LOCAL_ONLY_PROVIDER] pi: BYOM provider '${resolveSourceProvider(runtimeProviderId)}' baseUrl ${loopbackNative.baseUrl} is loopback-only — ` +
-              'a remote Pi session runs on the SSH host and cannot reach a service on this machine; ' +
-              'pick the XD gateway or a BYOM endpoint reachable from that host.',
-          );
-        }
+        await assertRemoteNativeProviderReachable(runtimeProviderId, opts.model);
       }
     }
     const initialWireModel = resolveWireModel(initialProvider, opts.model);
@@ -3041,9 +3113,15 @@ export class PiAgent extends BaseAgent {
     };
     for (const provider of nativeProviders) {
       if (provider.id === PI_PROVIDER_ID) continue;
+      const sourceProviderId = provider.sourceProviderId ?? provider.id;
+      // #12298: 宿主已知断开的订阅来源不进子代理路由。账号断开/移除后目录里的模型仍在,
+      // 父会话保留该 provider 块(重连后可直接切换),但子代理按这些名字派发会被接受,
+      // 然后在首次上游请求时必败(空 runId + 噪声失败通知)。路由不列即让调用方在派发前
+      // 撞上现有的「model not available in this session」拒绝,不创建 run、不尝试转发;
+      // 显式选择不被静默替换成父模型。宿主没给判据 / 读不到结论 → 不过滤。
+      if (this.deps.isNativeProviderSourceConnected?.(sourceProviderId) === false) continue;
       for (const model of provider.models) {
         const wireModel = model.wireId ?? model.id;
-        const sourceProviderId = provider.sourceProviderId ?? provider.id;
         const routeProxySessionToken = proxyTokenForSubagentProvider(provider, sourceProviderId);
         addSubagentModelRoute(
           model.id,
@@ -3397,6 +3475,18 @@ export class PiAgent extends BaseAgent {
       },
     );
     const explicitlyRequestedGateway = isExplicitPiGatewayProviderId(opts.providerId);
+    // An inherited Codex model can have no entry in either of Pi's model
+    // catalogs. Pi would treat it as a custom Cindy model and send the first
+    // request without the selected subscription's provider identity.
+    if (
+      !remote && !hosted && !reviewMode && !opts.resumeSessionId &&
+      !explicitlyRequestedGateway && !nativeResolveFailed &&
+      initialProvider === PI_PROVIDER_ID && !gatewayApiByModel.has(opts.model) &&
+      authProviderId === 'openai' &&
+      await opts.isNewMakerTask?.()
+    ) {
+      throw new Error(`Model '${opts.model}' is unavailable in the current Pi catalog. Choose a different model for this task.`);
+    }
     if (
       explicitlyRequestedGateway &&
       initialProvider === PI_PROVIDER_ID &&
@@ -3791,6 +3881,13 @@ export class PiAgent extends BaseAgent {
     let mcpBridge: PiExtraSpawnConfig['mcpBridge'] = null;
     let mcpEnv: PiExtraSpawnConfig['mcpEnv'] = {};
     let disposeSessionCtx: (() => void) | undefined;
+    let closeSessionInstance: (() => void) | undefined;
+    let sessionInstanceClosed = false;
+    const closeSessionInstanceOnce = (): void => {
+      if (sessionInstanceClosed) return;
+      sessionInstanceClosed = true;
+      closeSessionInstance?.();
+    };
     const registeredMcpServerNames = new Set<string>();
     // 远端会话:host 可 gate 掉 in-process MCP bridge(loopback URL 远端够不到;
     // Phase 1 不桥 orca/memory/ghost)。外部 HTTP MCP 直连不受影响。
@@ -3836,6 +3933,7 @@ export class PiAgent extends BaseAgent {
         mcpBridge = extra?.mcpBridge ?? null;
         mcpEnv = extra?.mcpEnv ?? {};
         disposeSessionCtx = extra?.disposeSessionCtx;
+        closeSessionInstance = extra?.closeSessionInstance;
         // 归属判定只认本会话实际注册过的 server 名(见 shared/mcp-tool-target.ts:
         // 盲切 `__` 会让第三方 server 冒名顶替第一方信任表)。
         for (const server of mcpBridge?.servers ?? []) {
@@ -3978,7 +4076,7 @@ export class PiAgent extends BaseAgent {
     // approval from permission mode, MCP/plugin state, or caller vendor options.
     // 受邀者不读本机用户的技能停用偏好(本机技能整体不加载)。
     const disabledSkillPaths = opts.remoteHostId || isolatedBotProfile(opts.botRuntimeProfile) || reviewMode || hostedGuest
-      ? [] : [...(this.deps.getDisabledSkillPaths?.() ?? [])];
+      ? [] : [...(await this.deps.getDisabledSkillPaths?.() ?? [])];
     let disabledSkillLaunch = snapshotDisabledSkillLaunch(disabledSkillPaths);
     const disabledSkillSnapshot = disabledSkillLaunch.identities;
     const loadProjectResourcesInPlace = !reviewMode && !isolatedBotProfile(opts.botRuntimeProfile) && !opts.remoteHostId && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly;
@@ -4135,7 +4233,7 @@ export class PiAgent extends BaseAgent {
       // 受邀者不带本机安装的托管技能(属于本机用户与其组织)。
       // 任务所在电脑提供了托管技能时，它们已作为项目技能放在影子目录，本机的不再加载。
       const managedSkills = opts.remoteHostId || reviewMode || hostedGuest || hosted?.controllerManagedSkills || opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly ? [] : await this.deps.getManagedSkills?.() ?? [];
-      const managedDisabledPaths = snapshotDisabledSkillLaunch(opts.remoteHostId || reviewMode || hostedGuest ? [] : this.deps.getDisabledSkillPaths?.() ?? []);
+      const managedDisabledPaths = snapshotDisabledSkillLaunch(opts.remoteHostId || reviewMode || hostedGuest ? [] : await this.deps.getDisabledSkillPaths?.() ?? []);
       const managedSourceIdentities = new Set(managedSkills.flatMap((skill) =>
         skill.path ? [canonicalSkillPath(skill.path)] : []));
       const managedSourcePaths = new Set(managedSkills.flatMap((skill) => skill.path ? [path.resolve(skill.path)] : []));
@@ -4144,7 +4242,8 @@ export class PiAgent extends BaseAgent {
       // The catalog path may alias a managed source. Apply the managed grant and
       // activation checks once, including paths already selected by the Bot.
       const additionalSkillPaths = [...new Map([
-        ...(loadProjectResourcesInPlace || opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly ? [] : botSkillSelection.explicitSkillPaths.filter((skillPath) =>
+        // In-place launches already pass project skills; a teammate's own skills live outside the project and still mount.
+        ...(opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly ? [] : (loadProjectResourcesInPlace ? botSkillSelection.ownSkillPaths : botSkillSelection.explicitSkillPaths).filter((skillPath) =>
           !managedSourcePaths.has(path.resolve(skillPath)) && !managedSourceIdentities.has(canonicalSkillPath(skillPath)))),
         // Host Skills of this session (e.g. 群协作 for a group's Cindy task); local, non-Review runtime only.
         ...(opts.remoteHostId || reviewMode || hostedGuest || opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly ? [] : (opts.hostSkills ?? []).map((skill) => skill.path)),
@@ -4268,6 +4367,19 @@ export class PiAgent extends BaseAgent {
     }
     const ctx: PiTranslateContext = createPiTranslateContext(this.deps.logger, { model: initialWireModel });
     piToolMarkupProjection(ctx).attachTerminalQueue(queue);
+    let responsesReceipt: string | undefined;
+    let completedResponsesId: string | undefined;
+    function readResponsesCompletion(): PiResponsesCompletion | undefined {
+      const receipt = responsesReceipt;
+      const responseId = completedResponsesId;
+      responsesReceipt = completedResponsesId = undefined;
+      const provider = mutablePiProviderId;
+      const model = mutableWireModel;
+      const source = mutableProviderId;
+      if (!receipt || !responseId || !source || !nativeProviderById.has(provider)) return;
+      return (providerId, fingerprint) => providerId === source && receipt === createHmac('sha256', runtimeInstanceId)
+        .update(JSON.stringify([provider, model, responseId, fingerprint])).digest('hex');
+    }
     ctx.getPriceVariant = opts.getPriceVariant;
     ctx.resolveUsagePriceVariant = opts.resolveUsagePriceVariant;
     ctx.workingContextWindow = startupWorkingContextWindow;
@@ -4296,6 +4408,7 @@ export class PiAgent extends BaseAgent {
     let appliedModelConfigHash = modelConfigHash;
     let pendingCurrentDescriptorRefresh = false;
     let retainedLiveGatewayModel = initialProvider === PI_PROVIDER_ID ? selectedRuntimeModel : undefined;
+    let receiveRetryHistory: ((message: string) => void) | undefined;
     const providerRefreshStages = new Map<string, {
       nonce: string;
       operation: 'inspect' | 'refresh' | 'tool-catalog';
@@ -4336,11 +4449,11 @@ export class PiAgent extends BaseAgent {
         : undefined);
     // Authorization belongs to the accepted input, not the foreground policy's lifetime.
     let currentAutoReviewAuthority: ReturnType<typeof autoReviewContext> | null;
-    const priorAutoReviewIntent = () => !autoReviewIntentInitialized ? undefined : JSON.stringify(currentAutoReviewAuthority ?? null) === JSON.stringify(autoReviewContext() ?? null) ? currentAutoReviewIntent : '';
+    const priorAutoReviewIntent = () => !autoReviewIntentInitialized ? undefined : sameAutoReviewAuthority(currentAutoReviewAuthority, autoReviewContext()) ? currentAutoReviewIntent : '';
     const autoReviewDecisionCache = new Map<string, Promise<AutoReviewDecision>>();
     // A synthetic continuation is not new user input, so it must not move the reply the user answered.
     const setAutoReviewIntent = (content: AutoReviewUserIntent, source = { authority: currentAutoReviewAuthority }, newUserInput = true): void => {
-      autoReviewActionContext.advance(typeof content !== 'string' && JSON.stringify(currentAutoReviewAuthority ?? null) === JSON.stringify(source.authority ?? null));
+      autoReviewActionContext.advance(typeof content !== 'string' && sameAutoReviewAuthority(currentAutoReviewAuthority, source.authority));
       if (newUserInput) autoReviewAgentText.beginUserInput();
       currentAutoReviewIntent = normalizeAutoReviewUserIntent(content);
       autoReviewIntentInitialized = true;
@@ -4463,6 +4576,7 @@ export class PiAgent extends BaseAgent {
         model: mutableModel,
         userIntent: currentAutoReviewIntent,
         precedingBlockedActions: autoReviewActionContext.precedingBlockedActions,
+        ...(subagentCall ? { subagentCall: true as const } : {}),
         ...((agentContext) => agentContext ? { agentContext } : {})(autoReviewAgentText.snapshot(undefined, !subagentCall)),
         ...(currentAutoReviewAuthority ? { authorizationContext: currentAutoReviewAuthority } : {}),
         action,
@@ -4515,19 +4629,168 @@ export class PiAgent extends BaseAgent {
     type PiSubagentStatusSummary = Pick<PiSubagentRunStatus,
       'runId' | 'taskId' | 'state' | 'startedAt' | 'updatedAt' | 'title' | 'description'>;
     const piSubagentStatuses = new Map<string, PiSubagentStatusSummary>();
-    let visionUsage: ReturnType<NonNullable<AgentDeps['createPiVisionUsageRecorder']>> | undefined;
-    let visionDisposalRequested = false;
-    let visionBoundaryDrained = false;
-    let visionUsageDisposed = false;
-    const closeVisionUsageIfStopped = (): void => {
-      if (!visionUsageDisposed && visionDisposalRequested && (piProcessExited || !proc)
-          && (!accountBoundaryTeardown || visionBoundaryDrained)) {
-        visionUsageDisposed = true;
-        visionUsage?.close();
-      }
-    };
-    const observedVisionRequests = new Set<string>();
     const piSubagentFingerprints = new Map<string, string>();
+    const piDetachedSubagentReceiptIds = new Set<string>();
+    const piDetachedSubagentIncompleteRunIds = new Set<string>();
+    const piDetachedSubagentTotals = new Map<
+      string,
+      { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number }
+    >();
+    const piDetachedSubagentFallbackSeq = new Map<string, number>();
+    const emitDetachedPiSubagentUsage = (status: PiSubagentRunStatus): void => {
+      // Sync subagent runs (`interactiveOwner === 'extension'`) stream their
+      // usageSegments through tool_execution_update → applyDelegatedUsage.
+      // Only detached/async runs (`interactiveOwner !== 'extension'`) bypass the
+      // extension's onUpdate channel and must settle their receipts here.
+      if (status.interactiveOwner === 'extension') return;
+      const runId = status.runId;
+      const taskId = status.taskId;
+      if (!runId || !taskId) return;
+      const segments = status.usageSegments?.length
+        ? status.usageSegments
+        : status.tasks.flatMap((task) => task.usageSegments ?? []);
+      const cumulative = status.usage
+        ? {
+            input: Number(status.usage.input ?? 0) || 0,
+            output: Number(status.usage.output ?? 0) || 0,
+            cacheRead: Number(status.usage.cacheRead ?? 0) || 0,
+            cacheWrite: Number(status.usage.cacheWrite ?? 0) || 0,
+            cost: Number(status.usage.cost ?? 0) || 0,
+          }
+        : undefined;
+      const segmentTotals = segments.length > 0
+        ? segments.reduce(
+            (sum, seg) => ({
+              input: sum.input + seg.input,
+              output: sum.output + seg.output,
+              cacheRead: sum.cacheRead + seg.cacheRead,
+              cacheWrite: sum.cacheWrite + seg.cacheWrite,
+              cost: sum.cost + seg.cost,
+            }),
+            { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+          )
+        : undefined;
+      const segmentsMatchCumulative =
+        cumulative === undefined ||
+        (segmentTotals !== undefined &&
+          segmentTotals.input === cumulative.input &&
+          segmentTotals.output === cumulative.output &&
+          segmentTotals.cacheRead === cumulative.cacheRead &&
+          segmentTotals.cacheWrite === cumulative.cacheWrite &&
+          Math.abs(segmentTotals.cost - cumulative.cost) < 1e-9);
+
+      const recordedAt = Date.now();
+      const newReceipts: Array<{
+        id: string;
+        model?: string;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        cacheCreateTokens: number;
+        costUsd?: number;
+        unpriced?: true;
+        recordedAt: number;
+      }> = [];
+
+      if (
+        segments.length > 0 &&
+        segmentsMatchCumulative &&
+        !piDetachedSubagentIncompleteRunIds.has(runId)
+      ) {
+        for (const seg of segments) {
+          const identity = `${runId}:${seg.id}`;
+          if (piDetachedSubagentReceiptIds.has(identity)) continue;
+          piDetachedSubagentReceiptIds.add(identity);
+          const previous = piDetachedSubagentTotals.get(runId);
+          piDetachedSubagentTotals.set(runId, {
+            input: (previous?.input ?? 0) + seg.input,
+            output: (previous?.output ?? 0) + seg.output,
+            cacheRead: (previous?.cacheRead ?? 0) + seg.cacheRead,
+            cacheWrite: (previous?.cacheWrite ?? 0) + seg.cacheWrite,
+            cost: (previous?.cost ?? 0) + seg.cost,
+          });
+          ctx.requestUsageTracker.ingest({
+            model: seg.model,
+            inputTokens: seg.input,
+            outputTokens: seg.output,
+            cacheReadTokens: seg.cacheRead,
+            cacheCreateTokens: seg.cacheWrite,
+          });
+          newReceipts.push({
+            id: `pi-child:${taskId}:${seg.id}`,
+            ...(seg.model ? { model: seg.model } : {}),
+            inputTokens: seg.input,
+            outputTokens: seg.output,
+            cacheReadTokens: seg.cacheRead,
+            cacheCreateTokens: seg.cacheWrite,
+            ...(seg.cost > 0 ? { costUsd: seg.cost } : {}),
+            recordedAt,
+          });
+        }
+      } else {
+        if (segments.length > 0 && !segmentsMatchCumulative) {
+          piDetachedSubagentIncompleteRunIds.add(runId);
+        }
+        if (cumulative) {
+          const previous = piDetachedSubagentTotals.get(runId);
+          const delta = {
+            input: Math.max(0, cumulative.input - (previous?.input ?? 0)),
+            output: Math.max(0, cumulative.output - (previous?.output ?? 0)),
+            cacheRead: Math.max(0, cumulative.cacheRead - (previous?.cacheRead ?? 0)),
+            cacheWrite: Math.max(0, cumulative.cacheWrite - (previous?.cacheWrite ?? 0)),
+            cost: Math.max(0, cumulative.cost - (previous?.cost ?? 0)),
+          };
+          if (delta.input || delta.output || delta.cacheRead || delta.cacheWrite || delta.cost) {
+            piDetachedSubagentIncompleteRunIds.add(runId);
+            piDetachedSubagentTotals.set(runId, {
+              input: (previous?.input ?? 0) + delta.input,
+              output: (previous?.output ?? 0) + delta.output,
+              cacheRead: (previous?.cacheRead ?? 0) + delta.cacheRead,
+              cacheWrite: (previous?.cacheWrite ?? 0) + delta.cacheWrite,
+              cost: (previous?.cost ?? 0) + delta.cost,
+            });
+            ctx.requestUsageTracker.ingest({
+              inputTokens: delta.input,
+              outputTokens: delta.output,
+              cacheReadTokens: delta.cacheRead,
+              cacheCreateTokens: delta.cacheWrite,
+            });
+            const seq = (piDetachedSubagentFallbackSeq.get(runId) ?? 0) + 1;
+            piDetachedSubagentFallbackSeq.set(runId, seq);
+            newReceipts.push({
+              id: `pi-unattributed:${runId}:${seq}`,
+              model: 'unknown',
+              unpriced: true,
+              inputTokens: delta.input,
+              outputTokens: delta.output,
+              cacheReadTokens: delta.cacheRead,
+              cacheCreateTokens: delta.cacheWrite,
+              recordedAt,
+            });
+          }
+        }
+      }
+
+      if (newReceipts.length === 0) return;
+      const settlementId = `pi-subagent:${runId}`.slice(0, 128);
+      queue.push({
+        type: 'account_usage',
+        source: 'pi',
+        data: {
+          type: 'pi/request_usage',
+          usage: {
+            settlementId,
+            receipts: newReceipts,
+            inputTokens: newReceipts.reduce((sum, r) => sum + r.inputTokens, 0),
+            outputTokens: newReceipts.reduce((sum, r) => sum + r.outputTokens, 0),
+            cacheReadTokens: newReceipts.reduce((sum, r) => sum + r.cacheReadTokens, 0),
+            cacheCreationTokens: newReceipts.reduce((sum, r) => sum + r.cacheCreateTokens, 0),
+            segments: newReceipts.filter((r) => !r.unpriced),
+            segmentsComplete: newReceipts.every((r) => !r.unpriced),
+          },
+        },
+      });
+    };
     const piSubagentApprovalRequests = new Set<string>();
     const piSubagentApprovalDeliveries = new Set<string>();
     const piSubagentApprovalDecisions = new Map<string, PiPermissionResolution>();
@@ -4623,35 +4886,6 @@ export class PiAgent extends BaseAgent {
       }
       for (const key of piSubagentApprovalDecisions.keys()) {
         if (key.startsWith(prefix)) piSubagentApprovalDecisions.delete(key);
-      }
-    };
-    const visionUsageOffsets = new Map<string, number>();
-    const observePiSubagentVision = async (status: PiSubagentRunStatus): Promise<void> => {
-      // Durable children can finish between polls. Their private spool survives
-      // independently of approvals and assistant/main-model usage.
-      if (visionUsage && status.runtimeOwnerId === subagentRuntimeOwnerId && status.parentSessionId === sid) {
-        const observe = (payload: unknown): void => {
-          if (!payload || typeof payload !== 'object') return;
-          const id = (payload as { requestId?: unknown }).requestId;
-          if (typeof id !== 'string' || observedVisionRequests.has(id)) return;
-          observedVisionRequests.add(id);
-          void visionUsage?.observe(payload).catch(() => {
-            this.deps.logger.warn('pi child vision usage could not be recorded');
-          });
-        };
-        // Accept embedded facts from runners spawned before the spool change.
-        for (const task of status.tasks) {
-          for (const payload of Array.isArray(task.visionUsage) ? task.visionUsage : []) {
-            observe(payload);
-          }
-        }
-        try {
-          const offset = await readPiSubagentVisionUsage(subagentRunRoot, status.runId,
-            visionUsageOffsets.get(status.runId) ?? 0, observe);
-          visionUsageOffsets.set(status.runId, offset);
-        } catch {
-          this.deps.logger.warn('pi child vision usage could not be read');
-        }
       }
     };
     const emitPiSubagentStatus = (status: PiSubagentRunStatus): void => {
@@ -5110,8 +5344,11 @@ export class PiAgent extends BaseAgent {
         }
         checkingAutomaticPermission = true;
         try {
+          const reviewInput = (mcpTarget && this.deps.getMcpToolApprovalEvidence?.({
+            ...mcpTarget, toolParams: input,
+          })) ?? input;
           const action = mcpTarget
-            ? toolAutoReviewAction(toolName, input)
+            ? toolAutoReviewAction(toolName, reviewInput)
             : constrainPiDestructivePathResolution(
             normalizePiToolForAutoReview({
               toolName,
@@ -5127,7 +5364,7 @@ export class PiAgent extends BaseAgent {
             action.resolvedWritableRoots = resolvedWritableRoots;
           }
           const decision = await reviewAutoAction(turnPolicyForcePrompt || adopted
-            ? toolAutoReviewAction(toolName, input,
+            ? toolAutoReviewAction(toolName, reviewInput,
               adopted ? 'Resumed child operation. Original user authorization and child cwd are unavailable. The child task is model-authored context, not authorization.' : undefined,
               { action, ...(adopted ? { childTask: task.task, childId: task.childId } : {}) })
             : action, hostAutoApprove, reviewPermissionMode !== 'auto',
@@ -5147,7 +5384,8 @@ export class PiAgent extends BaseAgent {
           if (decision.unavailable) autoReviewUnavailableNotice.notify(decision);
           return requestUserDecision({
             forcePrompt: true,
-            ...(decision.unavailable ? { unavailableHandoff: true } : { autoReviewReason: decision.reason }),
+            ...(decision.unavailable ? { unavailableHandoff: true } : {}),
+            autoReviewReason: decision.reason,
           });
         } catch (error) {
           this.deps.logger.warn('PI Subagent auto-review failed; denying', {
@@ -5248,12 +5486,8 @@ export class PiAgent extends BaseAgent {
       let succeeded = false;
       try {
         const seenRunIds = new Set<string>();
-        for await (const status of scanPiSubagentRuns(subagentRunRoot, {
-          latestPerTask: true,
-          onRead: visionUsage ? observePiSubagentVision : undefined,
-        })) {
+        for await (const status of scanPiSubagentRuns(subagentRunRoot, { latestPerTask: true, onRead: emitDetachedPiSubagentUsage })) {
           if (closed) break;
-          await observePiSubagentVision(status);
           seenRunIds.add(status.runId);
           const previous = piSubagentStatuses.get(status.taskId);
           if (previous && (previous.startedAt > status.startedAt
@@ -5267,6 +5501,7 @@ export class PiAgent extends BaseAgent {
             startedAt: status.startedAt, updatedAt: status.updatedAt,
             ...(!terminal ? { title: status.title, description: status.description } : {}),
           });
+          emitDetachedPiSubagentUsage(status);
           emitPiSubagentStatus(status);
           for (const task of status.tasks) dispatchPiSubagentApproval(status, task);
         }
@@ -5391,8 +5626,17 @@ export class PiAgent extends BaseAgent {
       if (typeof data.estimatedTokensAfter === 'number') result.estimatedTokensAfter = data.estimatedTokensAfter;
       return result;
     };
-    const runPiCompact = (instructions?: string): Promise<ManualCompactResult> =>
-      runExclusivePiRpc(() => requestPiCompact(instructions));
+    const runPiCompact = (instructions?: string, beforeDispatch?: () => Promise<void>): Promise<ManualCompactResult> =>
+      runExclusivePiRpc(async () => {
+        if (!beforeDispatch) return requestPiCompact(instructions);
+        // A host-tool grant can expire while this operation waits in the native RPC lane.
+        await beforeDispatch();
+        try {
+          return await requestPiCompact(instructions);
+        } catch (cause) {
+          throw Object.assign(new Error('Pi native context compaction failed', { cause }), { code: 'COMPACT_FAILED' });
+        }
+      });
     let sessionTransport: PiTransport | undefined;
     let localProcessSpawned = false;
     let runtimeCapabilityManifest: PiRuntimeCapabilityManifest | undefined;
@@ -5631,7 +5875,6 @@ export class PiAgent extends BaseAgent {
               let readable = 0;
               const activeStatuses: PiSubagentRunStatus[] = [];
               for await (const status of scanPiSubagentRuns(subagentRunRoot)) {
-                await observePiSubagentVision(status);
                 readable++;
                 if (!isPiSubagentTerminal(status.state)) activeStatuses.push(status);
               }
@@ -5689,7 +5932,8 @@ export class PiAgent extends BaseAgent {
     let durableSpawnEnv: NodeJS.ProcessEnv = {};
     // Both model controls and the UI use the same durable resume path. Track it
     // before yielding so close/account-boundary teardown can await its lease.
-    const resumeSubagent = async (taskId: string, message: string, childId?: string): Promise<string> => {
+    const resumeSubagent = async (taskId: string, message: string, childId?: string,
+      assertWriteAuthority?: () => void): Promise<string> => {
       if (closed || accountBoundaryTeardown) throw new Error('PI session is closed');
       if (!localSubagentSupported) throw new Error('PI Subagent is available only in local PI sessions.');
       const operation = (async () => {
@@ -5698,13 +5942,14 @@ export class PiAgent extends BaseAgent {
         // Model refresh writes and rolls back these files in the RPC lane. Read
         // the snapshot there too, so a child never freezes a mixed generation.
         // Launch/refresh below stay outside: they may enqueue their own RPC.
-        const [modelsJson, bridgeSource, runnerSource, cacheRulesJson] = await runExclusivePiRpc(() => {
+        const [modelsJson, bridgeSource, runnerSource, cacheRulesJson, settingsJson] = await runExclusivePiRpc(() => {
           if (closed) throw new Error('PI session is closed');
           return Promise.all([
             fs.readFile(path.join(configHome, 'models.json')),
             fs.readFile(bridgeExtensionPath),
             fs.readFile(subagentRunnerPath),
             fs.readFile(path.join(configHome, 'pi-cache-compatibility.json')),
+            fs.readFile(path.join(configHome, 'settings.json')),
           ]);
         });
         const runId = await resumePiSubagentRun(subagentRunRoot, taskId, message, {
@@ -5719,7 +5964,8 @@ export class PiAgent extends BaseAgent {
             ...reviewPathSnapshot,
           },
           runnerFallbackFile: subagentRunnerPath,
-          runtimeSnapshot: { modelsJson, bridgeSource, runnerSource, cacheRulesJson },
+          runtimeSnapshot: { modelsJson, bridgeSource, runnerSource, cacheRulesJson, settingsJson },
+          assertWriteAuthority,
         }, childId);
         if (!runId) throw new Error('No terminal PI Subagent run is available to resume.');
         await requestPiSubagentRefresh();
@@ -5762,28 +6008,6 @@ export class PiAgent extends BaseAgent {
           ));
         }
       }
-      // 视觉桥后端 env（层 C）：host 解析后注入，cindy-bridge 的 vision 工具读取。
-      // 键名可能含 API key，须纳入 piSecretEnvNames 剥离面。
-      // 传当前 session model：未命中视觉桥目标模型的 Pi 模型不注入 env、不注册
-      // vision 工具（零干扰，不因别的模型配置了视觉桥而改变本模型工具面）。
-      // sessionId 供 OpenCode Go 后端确定性派生会话头（spawn env 必须稳定）。
-      // 供应商分享受邀者不注入：视觉后端是本机用户自己的其它供应商，且 vision 工具直接读本机文件。
-      let visionBridgeEnv = hostedGuest
-        ? null
-        : this.deps.resolvePiVisionBridgeEnv?.(opts.model, opts.sessionId) ?? null;
-      if (visionBridgeEnv?.CINDY_PI_VISION_BRIDGE) {
-        try {
-          visionBridgeEnv = { ...visionBridgeEnv, CINDY_PI_VISION_BRIDGE: JSON.stringify({
-            ...JSON.parse(visionBridgeEnv.CINDY_PI_VISION_BRIDGE), usageToken: runtimeInstanceId,
-          }) };
-        } catch { /* Legacy invalid env retains its existing fail-closed behavior. */ }
-      }
-      visionUsage = visionBridgeEnv
-        ? this.deps.createPiVisionUsageRecorder?.(visionBridgeEnv, opts.sessionId) : undefined;
-      if (visionUsage) appendProxyDisposer(() => {
-        visionDisposalRequested = true;
-        closeVisionUsageIfStopped();
-      });
       // 这些值必须留在 Pi 父进程，供 models.json 的 $ENV 请求期解析及 bridge
       // client 使用；cindy-bridge 用该**仅含变量名**的清单在 bash spawn 边界剥离
       // 真值，阻止 LLM shell 绕过工具审批直连 localhost proxy/MCP 或盗用 BYOM key。
@@ -5793,7 +6017,6 @@ export class PiAgent extends BaseAgent {
         PI_SESSION_TOKEN_ENV,
         ...(piPackageManagementToken ? [PI_PACKAGE_MANAGEMENT_ENV] : []),
         PI_BASH_PACKAGE_HOME_ENV,
-        ...(visionBridgeEnv ? Object.keys(visionBridgeEnv) : []),
         ...Object.keys(authEnv),
         ...Object.keys(nativeEnv),
         ...Object.keys(mcpEnv),
@@ -5838,8 +6061,6 @@ export class PiAgent extends BaseAgent {
         // 外部 MCP header 真值只经 env 交给 bridge extension；host 生成独立名字，
         // 且这些键已进入 piSecretEnvNames，LLM 可调用的 bash 子进程拿不到。
         ...mcpEnv,
-        // 视觉桥后端 env（层 C）：键含 API key 已纳入 piSecretEnvNames 剥离面。
-        ...(visionBridgeEnv ? visionBridgeEnv : {}),
         // Input handoff askpass, owner's own local tasks only (deterministic per session).
         ...(!remote && !hosted && !reviewMode && opts.sessionId
           ? this.deps.runtimeConfig.taskShellEnv?.({ sessionId: opts.sessionId })
@@ -5914,7 +6135,15 @@ export class PiAgent extends BaseAgent {
         if (taskSystemPrompt) promptHash.update('\0task\0').update(taskSystemPrompt);
         spawnEnv[PI_APPEND_SYSTEM_PROMPT_HASH_ENV] = promptHash.digest('hex').slice(0, 16);
       }
-      mergeLoopbackNoProxy(spawnEnv);
+      if (!remote && this.deps.getLocalPiHttpsProxy) {
+        if (process.platform === 'win32') normalizeWindowsProxyEnv(spawnEnv);
+        const proxy = await this.deps.getLocalPiHttpsProxy(spawnEnv);
+        if (proxy) {
+          spawnEnv.HTTPS_PROXY = proxy;
+          spawnEnv.https_proxy = proxy;
+        }
+      }
+      mergeLoopbackNoProxy(spawnEnv, remote ? nativeProviders : []);
       durableSpawnEnv = spawnEnv;
       const initialHostProxyForward = nativeProviderById.get(initialProvider)?.hostProxyForward;
       companionEnvironment?.assertCurrent?.();
@@ -5952,6 +6181,27 @@ export class PiAgent extends BaseAgent {
           // Retry exhaustion already settled the old run. Its optional native
           // tail must not clear a new prompt's permission policy before start.
           if (ctx.turnSettled && (event.type === 'agent_settled' || event.type === 'auto_retry_end')) return;
+          if (event.type === 'extension_ui_request' && event.method === 'notify'
+            && typeof event.message === 'string' && event.message.startsWith(CINDY_PI_RESPONSES_COMPLETION_PREFIX)) {
+            const prefix = CINDY_PI_RESPONSES_COMPLETION_PREFIX + runtimeInstanceId + ':';
+            const proof = event.message.slice(prefix.length);
+            if (!remote && !hosted && !reviewMode && ctx.isStreaming
+              && event.message.startsWith(prefix) && /^[a-f0-9]{64}$/.test(proof)) {
+              responsesReceipt = proof;
+            }
+            return;
+          }
+          if (!remote && !hosted && !reviewMode) {
+            if (event.type === 'agent_start' || event.type === 'auto_retry_start') {
+              responsesReceipt = completedResponsesId = undefined;
+            } else if (event.type === 'message_end') {
+              const message = event.message as { role?: string; provider?: string; model?: string; responseId?: string } | undefined;
+              if (message?.role === 'assistant') {
+                completedResponsesId = message.provider === mutablePiProviderId && message.model === mutableWireModel
+                  && completedPiResponsesMessage(message) ? message.responseId : undefined;
+              }
+            }
+          }
           if (nativeRecovery) {
             switch (event.type) {
               case 'auto_retry_start':
@@ -5990,15 +6240,8 @@ export class PiAgent extends BaseAgent {
             providerFirstOutputLogged = false;
           }
           if (event.type === 'extension_ui_request' && event.method === 'notify' &&
-              typeof event.message === 'string' && event.message.startsWith(CINDY_PI_VISION_USAGE_PREFIX)) {
-            const prefix = `${CINDY_PI_VISION_USAGE_PREFIX}${runtimeInstanceId}:`;
-            if (event.message.startsWith(prefix) && event.message.length <= prefix.length + 4096) {
-              try {
-                void visionUsage?.observe(JSON.parse(event.message.slice(prefix.length))).catch(() => {
-                  this.deps.logger.warn('pi vision usage could not be recorded');
-                });
-              } catch { /* Invalid private frames never enter user messages or logs. */ }
-            }
+              typeof event.message === 'string' && event.message.startsWith('cindy:retry-history:')) {
+            receiveRetryHistory?.(event.message);
             return;
           }
           if (!remote && event.type === 'extension_ui_request' && event.method === 'notify' &&
@@ -6235,7 +6478,8 @@ export class PiAgent extends BaseAgent {
               dismissPending: true,
             });
           }
-          translatePiEvent(event, queue, ctx);
+          translatePiEvent(event, queue, ctx,
+            event.type === 'agent_settled' ? readResponsesCompletion() : undefined);
           if (event.type === 'compaction_end') {
             const nativeAutomaticFailure =
               event.aborted !== true &&
@@ -6294,7 +6538,6 @@ export class PiAgent extends BaseAgent {
           const hostAbortRequested = isCurrentTurnHostAbortRequested(ctx, true);
           const usage = ctx.pendingHostTurnStartToken === null ? piTurnUsageOf(ctx) : undefined;
           piProcessExited = true;
-          closeVisionUsageIfStopped();
           clearPiSubagentRefreshTimer();
           void deferProxyDisposalForDetachedRuns();
           disposePiTranslateContext(ctx);
@@ -6327,6 +6570,13 @@ export class PiAgent extends BaseAgent {
             // 等 MCP 调用在 detach 期间立即 401 或不可达, 破坏断链保活语义。
             // 本地 stdio 无 daemon, onExit 即真死, 保持清理。
             if (!remote) {
+              try {
+                closeSessionInstanceOnce();
+              } catch (err) {
+                this.deps.logger.warn('pi MCP session-instance cleanup failed (non-fatal)', {
+                  message: err instanceof Error ? err.message : String(err),
+                });
+              }
               try {
                 disposeSessionRegistrations();
               } catch (err) {
@@ -6434,6 +6684,47 @@ export class PiAgent extends BaseAgent {
       } catch {
         return null;
       }
+    };
+
+    const readRetryHistory = async (compactHistory: boolean, entryId?: string) => {
+      if (compactHistory) {
+        const nonce = randomBytes(16).toString('hex');
+        const prefix = `cindy:retry-history:${nonce}:`;
+        const payload = encodeURIComponent(JSON.stringify({ nonce, entryId }));
+        let receipt: { leafId: string | null; branch: ReturnType<typeof piRetryBranch> } | undefined;
+        let rejected: string | undefined;
+        receiveRetryHistory = message => {
+          if (!message.startsWith(prefix) || message.length > prefix.length + 2048) return;
+          try {
+            const data = JSON.parse(message.slice(prefix.length));
+            if (data?.error === 'Pi retry would discard output or session state' || data?.error === 'Pi retry has no failed response') {
+              rejected = data.error;
+              return;
+            }
+            if ((data.leafId === null || typeof data.leafId === 'string') &&
+                (data.branch === null || ((data.branch?.parentId === null || typeof data.branch?.parentId === 'string') &&
+                  typeof data.branch.requestTooLarge === 'boolean'))) receipt = data;
+          } catch { /* A missing receipt rejects dispatch. */ }
+        };
+        try {
+          const result = await proc.request({ type: 'prompt', message: `/cindy-retry-history ${payload}` });
+          if (result.success && rejected) throw new Error(rejected);
+          if (result.success && receipt) return receipt;
+          throw new TurnDispatchRejectedError('Pi retry history unavailable', { diagnostic: 'pi-retry-history-unavailable' });
+        } finally {
+          receiveRetryHistory = undefined;
+        }
+      }
+      const response = await proc.request({ type: 'get_tree' });
+      if (!response.success) {
+        const oversized = response.error === PI_RPC_OVERSIZED_FRAME_ERROR;
+        throw new TurnDispatchRejectedError(
+          oversized ? `Pi retry history unavailable: ${PI_RPC_OVERSIZED_FRAME_ERROR}` : 'Pi retry history unavailable',
+          oversized ? { diagnostic: 'pi-retry-history-frame-too-large' }
+            : { diagnostic: 'pi-retry-history-unavailable', upstreamStatus: piUpstreamStatus(response.error) },
+        );
+      }
+      return { leafId: rawPiSessionTreeLeafId(response.data), branch: entryId ? piRetryBranch(response.data, entryId) : null };
     };
 
     const readPersistedPlanModeFromEntries = async (): Promise<boolean | null> => {
@@ -7005,13 +7296,18 @@ export class PiAgent extends BaseAgent {
       let cleanupPending: AgentStartupCleanupPendingError | null = null;
       try {
         await proc.close();
+        try {
+          closeSessionInstanceOnce();
+        } catch (err) {
+          this.deps.logger.warn('pi MCP session-instance cleanup failed (non-fatal)', {
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
         piProcessExited = true;
-        closeVisionUsageIfStopped();
       } catch (error) {
         if (!remote) configHomeCleanupDeferredToQuarantine = true;
         let confirmStopped!: () => void;
         const whenStopped = new Promise<void>((resolve) => { confirmStopped = resolve; });
-        void whenStopped.then(() => { piProcessExited = true; closeVisionUsageIfStopped(); });
         cleanupPending = new AgentStartupCleanupPendingError(
           `pi startup failed and process cleanup remains unconfirmed: ${error instanceof Error ? error.message : String(error)}`,
           { cause: err, whenStopped },
@@ -7152,6 +7448,12 @@ export class PiAgent extends BaseAgent {
         budget ?? this.deps.resolveModelContextLimit?.(source, model) ?? undefined));
       return settings.compaction?.reserveTokens ?? 16_384;
     };
+    const loopbackProxyRebuildReason = 'Pi must restart to apply the changed loopback provider proxy bypass';
+    const needsLoopbackProxyRestart = (providers: readonly PiNativeProviderSpec[]): boolean => {
+      if (!remote) return false;
+      const bypass = new Set((durableSpawnEnv.NO_PROXY ?? '').split(',').map(host => host.trim()));
+      return !bypass.has('*') && loopbackProviderHosts(providers).some(host => !bypass.has(host));
+    };
     const previewPiModelSwitch = async (
       model: string,
       target?: { providerId?: string | null; contextWindowBudget?: number | null },
@@ -7230,7 +7532,7 @@ export class PiAgent extends BaseAgent {
         }
         if (!nativeModel) {
           return { action: 'unavailable', targetContextWindow: null, windowVerified: false,
-            reason: `Pi provider '${sourceId}' does not offer model '${model}'` };
+            modelNotOffered: true, reason: `Pi provider '${sourceId}' does not offer model '${model}'` };
         }
         inheritsNativeWindow = native.inheritModels === true && nativeModel.api === undefined
           && nativeModel.catalogAddition !== true && nativeModel.contextWindow === undefined;
@@ -7279,6 +7581,12 @@ export class PiAgent extends BaseAgent {
         }
       }
       const targetContextWindow = configuredWindow ? Math.max(configuredWindow, workingWindow) : null;
+      // Registry refresh cannot update Pi's process-level NO_PROXY. Reuse the
+      // existing rebuild path before publishing a catalog with a new alias.
+      if (needsLoopbackProxyRestart(latestProviders)) {
+        return { action: 'rebuild', targetContextWindow, windowVerified: false,
+          reason: loopbackProxyRebuildReason };
+      }
       // A refresh may change any provider block, so all credentials it references
       // must be synchronised with the running Pi process before it is published.
       // The private refresh bridge owns this update; this preview never handles a key.
@@ -7371,6 +7679,9 @@ export class PiAgent extends BaseAgent {
           }
         }
       }
+      // The resolver can change between preview and refresh. Check again before
+      // any configuration/registry mutation rather than accepting a late alias.
+      if (needsLoopbackProxyRestart(nextProviders)) throw new Error(loopbackProxyRebuildReason);
       const nextDescriptor = this.deps.resolvePiRuntimeModelDescriptor
         ? this.deps.resolvePiRuntimeModelDescriptor(sourceId, model)
         : this.capabilities.availableModels.find((candidate) => candidate.id === model);
@@ -7513,6 +7824,9 @@ export class PiAgent extends BaseAgent {
         for (const spec of nextProviders) {
           if (spec.id === PI_PROVIDER_ID) continue;
           const source = spec.sourceProviderId ?? spec.id;
+          // #12298: 与启动路径同一判据——刷新按 provider 清单整体重建路由,清单本身不带
+          // 连接态,不过滤就会把确知断开的订阅来源重新放回 modelRoutes,首次上游请求必败。
+          if (this.deps.isNativeProviderSourceConnected?.(source) === false) continue;
           const wasRegistered = subagentProxyTokens.has(source);
           const token = proxyTokenForSubagentProvider(spec, source);
           if (token && !wasRegistered && opts.sessionId && this.deps.registerPiProxySession) {
@@ -7567,13 +7881,13 @@ export class PiAgent extends BaseAgent {
      * 再不带档位切到不支持 `high` 的模型时 `mutableEffort` 仍是 `high`，直接下发会被
      * Pi 拒绕（开启失败）或与当前能力对不上。
      */
-    const applyThinkingEnabled = async (enabled: boolean): Promise<void> => {
+    const applyThinkingEnabled = async (enabled: boolean, selectedEffort?: Effort): Promise<void> => {
       // 目标模型不支持思考（快照为空）时没有什么可开：下发 off 并**保留**用户原来的
       // 档位记忆。否则同路由重选这类模型会发 xhigh、成功后还把 mutableEffort 改成
       // xhigh，用户之后切回支持 xhigh 的模型就被静默改了档。
       const thinkingUnsupported = activeEffortSnapshot !== undefined && activeEffortSnapshot.length === 0;
       const wanted = enabled && !thinkingUnsupported;
-      const remembered = pickSupportedEffort(activeEffortSnapshot, mutableEffort, startupEffort);
+      const remembered = pickSupportedEffort(activeEffortSnapshot, selectedEffort, mutableEffort, startupEffort);
       // 打开时回到会话当前的期望档位，而不是固定 xhigh：显式开关不该把用户选好的
       // max/medium 抹平——否则紧随其后的切模按 mutableEffort 归一化时又会把它降档。
       // 没有可用期望档位时才回到历史默认 xhigh。
@@ -7594,9 +7908,10 @@ export class PiAgent extends BaseAgent {
       // 发了 off，但那是能力所致，不能被记成「用户主动关闭」——否则之后不带档位切回
       // 推理模型会跳过档位恢复，思考再也打不开。
       thinkingExplicitlyOff = !enabled;
-      // 只在真的打开时更新档位记忆：关掉思考不丢档位——档位是用户的独立选择，
-      // 再打开应回到原档位，而不是回落到启动时的档位。
+      // 关掉思考保留原档位，除非这次选择显式带了新档位；二者是独立意图。
+      // 记忆同样等 RPC 成功后才更新，避免未确认的选择影响后续恢复。
       if (wanted) mutableEffort = targetEffort ?? 'xhigh';
+      else if (selectedEffort) mutableEffort = selectedEffort;
     };
     const switchModel = async (
       model: string,
@@ -7631,6 +7946,10 @@ export class PiAgent extends BaseAgent {
       }
       const provider = resolveProviderForModel(model, effectiveProviderId);
       const wireModel = resolveWireModel(provider, model);
+      await assertRemoteNativeProviderReachable(provider, model);
+      if (closed || piProcessExited || proc.isClosed) {
+        throw new Error('pi: session closed while checking provider reachability');
+      }
       if (effectiveProviderId && effectiveProviderId !== PI_PROVIDER_ID &&
           effectiveProviderId !== 'xd' && provider === PI_PROVIDER_ID) {
         throw new Error(`pi: provider '${effectiveProviderId}' cannot serve model '${model}'`);
@@ -7685,8 +8004,14 @@ export class PiAgent extends BaseAgent {
         // 同路由也可能带显式的思考开关（会话当前关思考、调用方重选同一模型并传
         // thinkingEnabled:true）：这里直接返回会让调用方以为开启成功，Pi 实际仍关闭，
         // 发送结算随后还会把这份选择清掉。
+        // An empty snapshot only accepts low as a UI placeholder, not a new remembered tier.
+        const selectedEffort = nextEffortSnapshot?.length === 0 ? undefined : setOpts?.effort;
         if (typeof setOpts?.thinkingEnabled === 'boolean') {
-          await applyThinkingEnabled(setOpts.thinkingEnabled);
+          await applyThinkingEnabled(setOpts.thinkingEnabled, selectedEffort);
+        } else if (selectedEffort) {
+          // A same-route selection still owns its tier; do not reopen explicitly disabled thinking.
+          if (thinkingExplicitlyOff) mutableEffort = selectedEffort;
+          else await applyThinkingEnabled(true, selectedEffort);
         }
         return;
       }
@@ -8021,6 +8346,15 @@ export class PiAgent extends BaseAgent {
       get model() {
         return mutableModel;
       },
+      retryFailedRuntimeCapabilityCapture: () => {
+        const manifest = runtimeCapabilityManifest;
+        if (closed || runtimeCapabilityRefreshPromise || !manifest
+          || (manifest.status !== 'failed' && manifest.status !== 'unknown')
+          || manifest.error?.code === 'unsupported') return;
+        void scheduleRuntimeCapabilityRefresh('ready').catch(() => {
+          this.deps.logger.warn('pi runtime capability refresh failed after Skill retry');
+        });
+      },
       getRuntimeCapabilities() {
         return runtimeCapabilityManifest;
       },
@@ -8186,15 +8520,14 @@ export class PiAgent extends BaseAgent {
           if (ctx.isStreaming) command.streamingBehavior = 'followUp';
           if (sendOpts?.retryTranscriptUserEntryId && !ctx.isStreaming) {
             await runExclusivePiRpc(async () => {
-              const before = await proc.request({ type: 'get_tree' });
-              if (!before.success) {
-                throw new TurnDispatchRejectedError(
-                  before.error === PI_RPC_OVERSIZED_FRAME_ERROR
-                    ? `Pi retry history unavailable: ${PI_RPC_OVERSIZED_FRAME_ERROR}`
-                    : 'Pi retry history unavailable',
-                );
-              }
-              const branch = piRetryBranch(before.data, sendOpts.retryTranscriptUserEntryId!);
+              // An unknown slash command becomes model input in Pi. Older bridges
+              // keep their native get_tree path and its explicit failure diagnostics.
+              const commands = await proc.request({ type: 'get_commands' });
+              const catalog = (commands.data as { commands?: { name?: string; source?: string }[] })?.commands;
+              const compactHistory = commands.success && Array.isArray(catalog) && catalog.some(
+                item => item.name === 'cindy-retry-history' && item.source === 'extension',
+              );
+              const { branch } = await readRetryHistory(compactHistory, sendOpts.retryTranscriptUserEntryId);
               if (!branch) {
                 if (expectedCompat) throw new TurnDispatchRejectedError('Pi cache recovery branch is not replayable');
                 return;
@@ -8204,11 +8537,8 @@ export class PiAgent extends BaseAgent {
               // transcript. Only the active model context is replaced by this retry.
               const payload = encodeURIComponent(JSON.stringify({ entryId: sendOpts.retryTranscriptUserEntryId }));
               const switched = await proc.request({ type: 'prompt', message: `/cindy-branch-switch ${payload}` });
-              const after = await proc.request({ type: 'get_tree' });
-              if (!after.success && after.error === PI_RPC_OVERSIZED_FRAME_ERROR) {
-                throw new TurnDispatchRejectedError(`Pi retry history unavailable: ${PI_RPC_OVERSIZED_FRAME_ERROR}`);
-              }
-              if (!switched.success || !after.success || normalizePiSessionTree(after.data).leafId !== branch.parentId) {
+              const after = await readRetryHistory(compactHistory);
+              if (!switched.success || after.leafId !== branch.parentId) {
                 throw new TurnDispatchRejectedError('Pi retry branch navigation was not confirmed');
               }
               rejectIfCancelled(sendOpts, 'send');
@@ -8575,10 +8905,11 @@ export class PiAgent extends BaseAgent {
         await requestPiSubagentRefresh();
       },
 
-      async resumeBackgroundTask(taskId: string, message: string, childId?: string): Promise<void> {
+      async resumeBackgroundTask(taskId: string, message: string, childId?: string,
+        assertWriteAuthority?: () => void): Promise<void> {
         if (closed) throw new Error('PI session is closed');
         if (!localSubagentSupported) throw new Error('PI Subagent is available only in local PI sessions.');
-        await resumeSubagent(taskId, message, childId);
+        await resumeSubagent(taskId, message, childId, assertWriteAuthority);
       },
 
       listBackgroundTasks() {
@@ -8693,12 +9024,6 @@ export class PiAgent extends BaseAgent {
           // leasing it out. Durable files stay on disk (ownership boundary, not
           // a data-removal boundary).
           await stopDetachedSubagentRunsForAccountBoundary();
-          if (visionUsage) {
-            try {
-              for await (const status of scanPiSubagentRuns(subagentRunRoot)) await observePiSubagentVision(status);
-            } catch { /* Preserve teardown if the optional durable usage read fails. */ }
-            finally { visionBoundaryDrained = true; closeVisionUsageIfStopped(); }
-          }
         } else {
           await deferProxyDisposalForDetachedRuns();
         }
@@ -8715,11 +9040,11 @@ export class PiAgent extends BaseAgent {
         // Until then the still-live process may continue reading its isolated
         // config, permission policy, and subagent routing snapshot.
         await proc.close();
+        closeSessionInstanceOnce();
         // Belt and braces for a transport that resolves `close()` without ever
         // emitting `onExit`: the supervisor must not wait out its hard deadline
         // holding a lease for a process that is already gone.
         piProcessExited = true;
-        closeVisionUsageIfStopped();
         if (!remote) {
           // 会话结束:清理隔离的 configHome 与 runtime 文件(onExit 幂等,二者先到先清)。
           await cleanupConfigHome();
@@ -8740,6 +9065,11 @@ export class PiAgent extends BaseAgent {
 
       getPendingTurnUsage() {
         return ctx.turnGeneration > 0 && ctx.pendingHostTurnStartToken === null ? piTurnUsageOf(ctx) : undefined;
+      },
+      isCompactingDeliveredReply() {
+        return !proc.isClosed && !ctx.turnSettled && ctx.pendingHostTurnStartToken === null
+          && ctx.replyPhase === 'threshold-compaction'
+          && piToolMarkupProjection(ctx).hasDeliveredReply(ctx.finalAssistantText);
       },
 
       setInteractionResolver(resolver: InteractionResolver): void {
@@ -8929,9 +9259,9 @@ export class PiAgent extends BaseAgent {
         return path;
       },
 
-      async compactSession(instructions?: string): Promise<ManualCompactResult> {
+      async compactSession(instructions?: string, beforeDispatch?: () => Promise<void>): Promise<ManualCompactResult> {
         // Manual compact shares the session RPC chain with prompts and model controls.
-        return runPiCompact(instructions);
+        return runPiCompact(instructions, beforeDispatch);
       },
 
       async previewRewindFiles(): Promise<RewindFilesResult> {
@@ -10193,8 +10523,11 @@ export class PiAgent extends BaseAgent {
           return;
         }
         try {
+          const reviewInput = (mcpTarget && this.deps.getMcpToolApprovalEvidence?.({
+            ...mcpTarget, toolParams: input,
+          })) ?? input;
           const action = mcpTarget || toolName === 'cindy_pi_extension' || toolName === 'cindy_pi_command'
-            ? toolAutoReviewAction(toolName, input)
+            ? toolAutoReviewAction(toolName, reviewInput)
             : constrainPiDestructivePathResolution(
             normalizePiToolForAutoReview({
               toolName,

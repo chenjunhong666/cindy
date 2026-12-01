@@ -64,6 +64,9 @@ const SESSION_TOKEN_ENV = 'CINDY_PI_SESSION_TOKEN';
 const RENAME_RETRY_ATTEMPTS = 10;
 const RENAME_RETRY_STEP_MS = 25;
 const RENAME_RETRY_MAX_MS = 100;
+const READ_RETRY_ATTEMPTS = 5;
+const READ_RETRY_STEP_MS = 10;
+const READ_RETRY_MAX_MS = 50;
 // Terminal status has no next tick to fall back on, so it gets its own, wider
 // budget (~5s of sleeps on top of each write's own rename retries).
 const TERMINAL_STATUS_ATTEMPTS = 20;
@@ -82,15 +85,29 @@ function sleepSync(ms) {
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (_) {}
 }
 
+function isTransientFileShareError(error) {
+  const code = error && error.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+function readJsonWithRetry(file) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return readJson(file);
+    } catch (error) {
+      if (!isTransientFileShareError(error) || attempt >= READ_RETRY_ATTEMPTS - 1) throw error;
+      sleepSync(Math.min(READ_RETRY_STEP_MS * (attempt + 1), READ_RETRY_MAX_MS));
+    }
+  }
+}
+
 function renameWithRetry(tmp, file) {
   for (let attempt = 0; ; attempt += 1) {
     try {
       fs.renameSync(tmp, file);
       return;
     } catch (error) {
-      const code = error && error.code;
-      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
-      if (!transient || attempt >= RENAME_RETRY_ATTEMPTS - 1) {
+      if (!isTransientFileShareError(error) || attempt >= RENAME_RETRY_ATTEMPTS - 1) {
         // Do not leave the staged copy behind: a caller that swallows this
         // error retries on its next tick and would accumulate one file per try.
         try { fs.unlinkSync(tmp); } catch (_) {}
@@ -509,7 +526,7 @@ function main() {
     }
     for (const file of files) {
       let control;
-      try { control = readJson(path.join(controlDir, file)); } catch (_) { continue; }
+      try { control = readJsonWithRetry(path.join(controlDir, file)); } catch (_) { continue; }
       if (!control || control.action !== 'stop' || control.version !== CONTROL_VERSION) continue;
       const requestId = typeof control.requestId === 'string' ? control.requestId : '';
       if (requestId && state.processedControlIds.has(requestId)) continue;
@@ -688,11 +705,17 @@ function main() {
       }).flatMap(function (file) {
         const filePath = path.join(controlDir, file);
         try {
-          const control = readJson(filePath);
+          const control = readJsonWithRetry(filePath);
           let modifiedAt = 0;
           try { modifiedAt = fs.statSync(filePath).mtimeMs; } catch (_) {}
           return [{ file: file, filePath: filePath, control: control, modifiedAt: modifiedAt }];
         } catch (error) {
+          if (error && error.code === 'ENOENT') return [];
+          // A transient Windows sharing lock (e.g. AV scanner or concurrent
+          // chmod) can outlast one retry burst. Keep the file for the next
+          // poll rather than treating a valid stop/approval as corrupt and
+          // deleting it.
+          if (isTransientFileShareError(error)) return [];
           safeAppendTranscript(state, {
             type: 'cindy.subagent.control_error',
             at: Date.now(),
@@ -923,19 +946,6 @@ function main() {
           try { request = JSON.parse(typeof event.placeholder === 'string' ? event.placeholder : '{}'); } catch (_) {}
           const receipt = !task.stopRequested && !state.stopRequested ? cacheInputTracker.read(request && request.key) : undefined;
           send(task, { type: 'extension_ui_response', id: event.id, value: JSON.stringify(receipt || {}) });
-          return;
-        }
-        if (event.type === 'extension_ui_request' && event.method === 'notify'
-            && typeof event.message === 'string' && event.message.startsWith('cindy:pi-vision-usage:')) {
-          try {
-            const vision = JSON.parse(childEnv.CINDY_PI_VISION_BRIDGE || '{}');
-            const prefix = 'cindy:pi-vision-usage:' + vision.usageToken + ':';
-            if (vision.usageToken && event.message.startsWith(prefix) && event.message.length <= prefix.length + 4096) {
-              const usage = JSON.parse(event.message.slice(prefix.length));
-              // Keep per-request facts out of the bounded task/approval snapshot.
-              fs.appendFileSync(path.join(config.runDir, 'vision-usage.jsonl'), JSON.stringify(usage) + '\n', { encoding: 'utf8', mode: 0o600 });
-            }
-          } catch (_) { /* Private usage never becomes tool output or an approval. */ }
           return;
         }
         safeAppendTranscript(state, { type: 'cindy.subagent.child_event', at: Date.now(), childId: task.childId, event: event });

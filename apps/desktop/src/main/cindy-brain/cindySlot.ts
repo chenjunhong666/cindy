@@ -1,3 +1,5 @@
+import { isStrictBase64Chars, parseBase64DataUrl } from '@cindy/maker-shared';
+import type { PluginMediaRequestContext } from '../model-access/pluginMediaRequest.js';
 import { EvaluationError } from '../cindy-evaluate/errors.js';
 import type { EvaluationContext } from '../cindy-evaluate/service.js';
 import type { CindyEvaluateToolRequest } from 'cindy-tools';
@@ -6,8 +8,8 @@ import type { CindyEvaluateToolRequest } from 'cindy-tools';
  * ---------------------------------------------------------------------------
  * 意识沙箱零网络零文件,
  * 想用 AI 只能经管子请主机代办。本模块处理存量上行 cindy-request
- * (旧名 model-request 兼容)。新的通用媒体模型调用由当前 Agent 使用 Cindy Core
- * media 工具发起，不再从插件沙箱或面板进入本链：
+ * (旧名 model-request 兼容)。获准的 media_request 直接调用 Cindy AI 网关；
+ * 以下是存量媒体生成代办：
  *
  *   电子脑 cindy.send({type:'cindy-request', kind:'gen_image'|'edit_image'|'gen_video'|'edit_video', …})
  *     → 资格审(声明了 'cindy' 卡槽 + 能力详单?按类目.动作粒度)
@@ -73,6 +75,7 @@ import {
   GHOST_VIDEO_REF_MODES,
   GHOST_VIDEO_RESOLUTIONS,
   type GhostCindyEmbedInputType,
+  type GhostDirectMediaResponse,
   type GhostImageAspectRatio,
   type GhostModelTier,
   type GhostPipeModelResult,
@@ -148,6 +151,7 @@ export interface CindySlotDeps {
   getOwnerScopeKey(): string;
   /** true 表示账号运行时正在 teardown / replacement，所有新旧任务均 fail closed。 */
   isOwnerBoundaryPending(): boolean;
+  dispatchMediaRequest?(request: unknown, context: PluginMediaRequestContext): Promise<GhostDirectMediaResponse | { ok: false; errorCode: string; message: string }>;
   /** 原校验通过后，宿主把旧入参适配到 Core；只返回已入仓的媒体。 */
   invokeMedia(params: {
     kind: LegacyMediaKind;
@@ -294,6 +298,7 @@ export interface CindySlotDeps {
     /** 插件显式给的输出上限;undefined = 不钳(失控兜底是 timeoutMs)。 */
     maxTokens?: number;
     timeoutMs: number;
+    signal?: AbortSignal;
     /**
      * 本次快问快答的路由(用户在详情页选的模型或身份卡声明偏好解析出的终态,
      * 见 utility-model/textOneshotPinOptions);缺省 = 跟随系统辅助模型链。
@@ -314,6 +319,8 @@ export interface CindySlotDeps {
    * 解析不到(目录没有/已停用/不可路由)返回 null = 按未声明处理。
    */
   resolveOneshotModel?(modelId: string): { providerId: string; agentKind: AgentKind; model: string } | null;
+  /** Reuse the original tool invocation's cancellation; no new request owner. */
+  getPendingCallSignal?(ghostId: string, callId: string): AbortSignal | null;
   /**
    * 管子续命挂钩(pipeDispatcher.holdCall/releaseCall 接线):tool-call
    * 触发的同步视频代办开始时 hold(budgetMs = 这单的轮询预算),结束时
@@ -607,6 +614,45 @@ export class GhostCindySlot {
     return atStart || this.isModelAccessTransient();
   }
 
+  private async handleDirectMediaRequest(ghostId: string, payload: unknown, sessionId?: string): Promise<GhostPipeModelResult> {
+    const ghost = this.deps.getGhost(ghostId);
+    const owner = this.deps.getOwnerScopeKey();
+    const isCurrent = () => {
+      const current = this.deps.getGhost(ghostId);
+      return !this.deps.isOwnerBoundaryPending() && this.deps.getOwnerScopeKey() === owner
+        && current?.instanceKey === ghost?.instanceKey && current?.dir === ghost?.dir
+        && ghostCindyModelActionApproved(current, 'media_request');
+    };
+    const forbidden = { ok: false as const, errorCode: 'PERMISSION_DENIED', message: '插件或账号未获准直接调用 Cindy AI 媒体能力' };
+    if (!isCurrent()) return forbidden;
+    if (!this.deps.dispatchMediaRequest) return { ok: false, errorCode: 'UNAVAILABLE', message: '宿主不支持媒体直调' };
+
+    const count = this.inflight.get(ghostId) ?? 0;
+    const limit = this.deps.getInflightLimit?.(ghostId) ?? null;
+    if (limit !== null && count >= limit) {
+      return { ok: false, errorCode: 'BUSY', message: '同时进行的代办已达上限' };
+    }
+    this.inflight.set(ghostId, count + 1);
+    try {
+      const result = await this.deps.dispatchMediaRequest(payload, {
+        owner, instance: ghost?.instanceKey ?? ghostId, sessionId, isCurrent,
+        resolveAudio: async hash => {
+          const media = await this.deps.resolveOwnedMedia(ghostId, hash, owner);
+          return isCurrent() ? media?.absPath : undefined;
+        },
+      });
+      return isCurrent() ? result : forbidden;
+    } catch {
+      return isCurrent()
+        ? { ok: false, errorCode: 'INTERNAL', message: '媒体请求未完成' }
+        : forbidden;
+    } finally {
+      const remaining = (this.inflight.get(ghostId) ?? 1) - 1;
+      if (remaining > 0) this.inflight.set(ghostId, remaining);
+      else this.inflight.delete(ghostId);
+    }
+  }
+
   /**
    * 处理一条 cindy-request(ghost-pipe:send 的 invoke 返回值即本结果)。
    * 永不 reject——一切失败折叠成 { ok:false, message },沙箱拿到的是
@@ -638,6 +684,9 @@ export class GhostCindySlot {
       provider?: unknown;
       callerTool?: unknown;
     };
+    if (p?.kind === 'media_request') {
+      return this.handleDirectMediaRequest(ghostId, payload, sessionId);
+    }
     if (p?.kind === 'decisions' || p?.kind === 'rerank' || p?.kind === 'list_models') {
       const input = payload as Record<string, unknown>;
       const api = p.kind === 'list_models' ? input.api : p.kind;
@@ -664,8 +713,13 @@ export class GhostCindySlot {
           readImage: async ref => {
             assertCurrent();
             if (ref.startsWith('data:')) {
-              if (ref.length > 44 * 1024 * 1024 || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]*={0,2}$/.test(ref)) throw new EvaluationError('INVALID_INPUT', '图片 data URL 无效或过大');
-              return Buffer.from(ref.slice(ref.indexOf(',') + 1), 'base64');
+              const parsed = ref.length <= 44 * 1024 * 1024
+                ? parseBase64DataUrl(ref, /^data:image\/(?:png|jpeg|webp|gif);base64$/, { allowEmpty: true })
+                : null;
+              if (!parsed || !isStrictBase64Chars(parsed.payload, { allowEmpty: true })) {
+                throw new EvaluationError('INVALID_INPUT', '图片 data URL 无效或过大');
+              }
+              return Buffer.from(parsed.payload, 'base64');
             }
             const hash = /^cindy-media:\/\/blobs\/([a-f0-9]{64})\.[a-z0-9]+$/.exec(ref)?.[1] ?? ref;
             const media = await this.deps.resolveOwnedMedia(ghostId, hash, owner);
@@ -1643,6 +1697,9 @@ export class GhostCindySlot {
       return { ok: false, message: 'callId 不合法(1–128 字符的字符串,或不传)', errorCode: 'INVALID_PARAMS' };
     }
     const callId = (p.callId as string | undefined) ?? 'unattributed';
+    const signal = typeof p.callId === 'string' ? this.deps.getPendingCallSignal?.(ghostId, p.callId) ?? undefined : undefined;
+    const cancelled = () => ({ ok: false as const, message: '原工具调用已取消', errorCode: 'CANCELLED' });
+    if (signal?.aborted || typeof p.callId === 'string' && this.deps.getPendingCallSignal && !signal) return cancelled();
     const oneshot = this.deps.oneshotText;
     if (!oneshot) {
       return { ok: false, message: '主机当前不支持快问快答(能力未接线)', errorCode: 'INTERNAL' };
@@ -1688,7 +1745,9 @@ export class GhostCindySlot {
         maxTokens: p.maxTokens as number | undefined,
         timeoutMs: GHOST_ONESHOT_TEXT_TIMEOUT_MS,
         route,
+        ...(signal ? { signal } : {}),
       });
+      if (signal?.aborted) return cancelled();
       if (!outcome.ok) {
         this.deps.log?.warn('ghost cindy-request oneshot_text failed', {
           ghostId,
@@ -1746,6 +1805,9 @@ export class GhostCindySlot {
         chars: text.length,
       });
       return { ok: true, text, ...(outcome.model !== undefined ? { model: outcome.model } : {}) };
+    } catch (error) {
+      if (signal?.aborted) return cancelled();
+      throw error;
     } finally {
       this.releaseInflight(ghostId);
     }

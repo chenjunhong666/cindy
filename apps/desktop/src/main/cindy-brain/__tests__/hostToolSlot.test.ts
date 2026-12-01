@@ -25,7 +25,7 @@ const lifecycle = createGhostProductionCallbacks<{ getGhostRuntime(): GhostRunti
 });
 const hostLifecycle = createGhostProductionCallbacks<{ runtime: GhostRuntime }>({
   source: new URL('../../../../../host/src/plugins/runtime.ts', import.meta.url),
-  variables: ['disposeRuntimeHostServices', 'runtime'],
+  variables: ['disposeRuntimeHostServices', 'chromiumFailure', 'runtime'],
 });
 
 // Test value: the production gateway must preserve raw tool results and enforce §1.2/§3
@@ -91,6 +91,27 @@ it('requires usage permission and suppresses a quota result after plugin revocat
   const late = await request();
   expect(code(late)).toBe('PERMISSION_DENIED');
   expect(JSON.stringify(late)).not.toContain('only-owner-account');
+});
+
+// Unit / #11274: existing usage-only approval admits the new method without history.
+it('admits session quota under the existing usage group only', async () => {
+  const f = fixture();
+  f.ghost.manifest.agent!.hostTools = ['history'];
+  const readSession = vi.fn(async () => ({ status: 'unavailable' }));
+  const ports: PluginHostToolPorts = { ...f.ports, createRuntime: (_server, caller) => {
+    const server = createXdtHelperMcpServer({
+      subscriptionUsage: { read: vi.fn(), readSession }, authorizeCall: authorizePluginHostToolCall,
+    }, { agentKind: 'codex', workingDir: '', hostCaller: caller });
+    return { ...server.hostTools, close: () => server.close() };
+  } };
+  const request = () => handlePluginHostToolRequest('dashboard', {
+    type: 'host-tool-request', server: 'cindy_helper', tool: 'get_session_quota', args: { sessionId: 'target' },
+  }, () => true, ports);
+  expect(code(await request())).toBe('PERMISSION_DENIED');
+  expect(readSession).not.toHaveBeenCalled();
+  f.ghost.manifest.agent!.hostTools = ['usage'];
+  expect((await request()).isError).not.toBe(true);
+  expect(readSession).toHaveBeenCalledOnce();
 });
 
 // Unit / #10794 P1: raw provider reads must use the declared usage group. The
@@ -268,14 +289,17 @@ describe('plugin Host tool entry', () => {
       log: { info: noop, warn: noop }, disconnectRoutineSource: noop,
       releasePluginUiRegions: noop, releasePluginAppearance: noop,
       pluginDeviceSync: { invalidate: noop }, pluginLiveScreenViews: { invalidate: noop }, getGhostPipeDispatcher: () => ({ onRuntimeState: noop }),
-      networkSlotSingleton: null, fsSlotSingleton: null, getDesktopHostTerminalService: () => ({ disposePlugin: noop }),
+      networkSlotSingleton: null, fsSlotSingleton: null, liveScreenHostSingleton: null, getDesktopHostTerminalService: () => ({ disposePlugin: noop }),
+      getGhostFormDialogBridge: () => null,
       disposePluginHostTools, modelPickerSingleton: null, pluginInvocations: { invalidate: noop },
       invocationRuntimeGenerations: new Map(), broadcastGhostRuntimeStates: noop,
     };
     const runtime = environment === 'desktop' ? lifecycle(deps).getGhostRuntime() : hostLifecycle({
       GhostRuntime, sandbox: { adapter: deps.electronSandboxAdapter }, log: deps.log,
       network: { disposeGhost: noop }, fsSlot: { disposePlugin: noop },
-      options: { publish: noop, onPluginStopped: disposePluginHostTools }, dispatcher: { onRuntimeState: noop },
+      options: { publish: noop, onPluginStopped: disposePluginHostTools, chromium: { available: true } },
+      dispatcher: { onRuntimeState: noop },
+      profileHoldMessage: () => null, desktopPause: null, closed: false, publish: noop,
     }).runtime;
     const ghost = fixture().ghost;
     try {
