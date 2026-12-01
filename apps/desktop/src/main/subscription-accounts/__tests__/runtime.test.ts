@@ -1384,6 +1384,13 @@ describe('pooled Codex model discovery', () => {
     await refreshSubscriptionPool('openai', true);
     await refreshSubscriptionPoolCodexModels();
     expect(readSubscriptionPoolCodexModels()?.map(m => m.id)).toEqual(['default-model', 'healthy-model', 'second-page']);
+    // Unit regression for the composer losing its selected model: unlike a
+    // failed model/list, an account status read can fail before model discovery.
+    h.read.mockRejectedValueOnce(new AccountServiceUnreachableError('temporary account read failure'));
+    const unreadable = await refreshSubscriptionPool('openai', true);
+    expect(unreadable.accounts.find(a => a.id === 'default')?.status).toBe('unavailable');
+    await refreshSubscriptionPoolCodexModels();
+    expect(readSubscriptionPoolCodexModels()?.map(m => m.id)).toEqual(['default-model', 'healthy-model', 'second-page']);
     resetDefaultSubscriptionCodexDiscovery(false);
     expect(readSubscriptionPoolCodexModels()?.map(m => m.id)).toEqual(['healthy-model', 'second-page']);
     resetDefaultSubscriptionCodexDiscovery(true);

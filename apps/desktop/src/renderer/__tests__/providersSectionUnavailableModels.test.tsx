@@ -823,6 +823,18 @@ describe('ProvidersSection — 双栏管理', () => {
     expect(setModelVisibilities).not.toHaveBeenCalled();
   });
 
+  // Unit regression: an unreadable configured OpenAI pool must retain its
+  // settings entry even when a stale legacy removal preference still exists.
+  it('keeps the unreadable OpenAI account pool visible despite a legacy removal preference', async () => {
+    providerSnapshotState.customOverride = {
+      id: 'openai', name: 'OpenAI', source: 'builtin', connected: false, removed: true,
+      auth: { method: 'oauth', native: 'codex' }, agents: ['codex'], routing: {}, models: { codex: [] },
+      subscriptionAccountPool: 'openai', subscriptionReadUnavailable: true,
+    };
+    render(<MemoryRouter><ProvidersSection /></MemoryRouter>);
+    expect(await screen.findByRole('button', { name: /OpenAI/ })).toBeTruthy();
+  });
+
   it('首个可见供应商默认选中;未连接内置渠道不占行;零模型仍可手动刷新', async () => {
     // ProvidersSection 内部消费 useSearchParams(深链定位),测试需要 Router 上下文。
     render(React.createElement(MemoryRouter, null, React.createElement(ProvidersSection)));

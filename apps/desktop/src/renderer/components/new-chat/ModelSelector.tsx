@@ -4840,12 +4840,18 @@ export function ModelSelector({
   const triggerFastOn = triggerFastSupported ? fastMode ?? false : false;
   // 已建任务的断开态保留模型身份；菜单同时提供重新连接与改选其他来源。
   const showSourceDisconnected = !noSource && sourceDisconnected && !!currentProviderId;
-  // A connected provider lacking this model is unavailable, not signed out.
-  const selectedSourceUnavailable = showSourceDisconnected && disconnectedProvider?.connected === true &&
-    !!currentAgentKind && chatEligibleSourcesForModel([disconnectedProvider], modelId, currentAgentKind, { includeDisabled: true }).length === 0;
-  const sourceIssueLabel = t(selectedSourceUnavailable
-    ? 'newChat.modelSelector.source.unavailable'
-    : 'newChat.modelSelector.source.disconnected');
+  // A failed subscription read provides no sign-out evidence, even when the
+  // current catalog cannot offer a send route. Keep the host's send gate intact.
+  const subscriptionReadUnavailable = showSourceDisconnected &&
+    disconnectedProvider?.subscriptionReadUnavailable === true;
+  const selectedSourceUnavailable = subscriptionReadUnavailable ||
+    (showSourceDisconnected && disconnectedProvider?.connected === true && !!currentAgentKind &&
+      chatEligibleSourcesForModel([disconnectedProvider], modelId, currentAgentKind, { includeDisabled: true }).length === 0);
+  const sourceIssueLabel = t(subscriptionReadUnavailable
+    ? 'subscriptionAccounts.unavailable'
+    : selectedSourceUnavailable
+      ? 'newChat.modelSelector.source.unavailable'
+      : 'newChat.modelSelector.source.disconnected');
   const baseAriaLabel = noSource
     ? t('newChat.modelSelector.source.connect')
     : showSourceDisconnected

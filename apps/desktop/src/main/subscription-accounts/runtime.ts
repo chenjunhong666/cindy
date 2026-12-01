@@ -146,7 +146,7 @@ interface OwnerRuntime {
   invalidated: Map<string, { token: string; reason: string }>;
   /** Actual account failures outrank optimistic cached quota for new assignments. */
   quotaCooling: Map<string, Record<string, number>>;
-  codexModels: Map<string, { auth: AccountSnapshot['auth']; models: CatalogModel[]; failedAt?: number }>;
+  codexModels: Map<string, { auth: AccountSnapshot['auth']; accountKey?: string; models: CatalogModel[]; failedAt?: number }>;
   codexModelFlights: Map<string, { promise: Promise<void>; forced: boolean }>;
   codexCatalogs?: Map<string, readonly CatalogModel[]>;
   publishedCodexCatalog?: Record<string, readonly CatalogModel[] | null> | null;
@@ -837,6 +837,16 @@ async function snapshot(
     } } };
     const previous = state.cache.get(key);
     state.cache.set(key, result);
+    // Keep last-known model metadata across a failed read, never across a
+    // confirmed sign-out or a confirmed identity/workspace change.
+    if (provider === 'openai') {
+      const retained = state.codexModels.get(id);
+      if (retained && ((!result.auth.authenticated && !result.unavailable)
+        || (result.auth.authenticated && (
+          (retained.auth.identity && result.auth.identity && retained.auth.identity !== result.auth.identity)
+          || (retained.accountKey && result.accountKey && retained.accountKey !== result.accountKey)
+        )))) state.codexModels.delete(id);
+    }
     if (!result.auth.authenticated && !result.unavailable && (!previous || previous.auth.authenticated)) {
       await writeStoredAccountUsage(provider, id, null, () => accountStillPresent(state, provider, id)
         && state.cache.get(key) === result).catch(() => log.warn('Account quota persistence unavailable'));
@@ -1098,8 +1108,14 @@ export async function refreshSubscriptionPoolCodexModels(
   const serving = found ? new Set(servingAccounts(found).map(account => account.id)) : null;
   const refreshAccount = async (id: string): Promise<void> => {
     const loggingIn = () => [...state.logins].some(([key, login]) => key.startsWith('openai:') && login.accountId === id);
-    const auth = state.cache.get(keyOf('openai', id))?.auth;
-    if (!auth?.authenticated || loggingIn()) { state.codexModels.delete(id); return; }
+    const account = state.cache.get(keyOf('openai', id));
+    const auth = account?.auth;
+    if (loggingIn() || (id === 'default' && !defaultAccountBound('openai'))) {
+      state.codexModels.delete(id);
+      return;
+    }
+    if (account?.unavailable) return;
+    if (!account || !auth?.authenticated) { state.codexModels.delete(id); return; }
     const previous = state.codexModels.get(id);
     if (!force && previous?.auth === auth && (previous.failedAt === undefined
       || Date.now() - previous.failedAt < ACCOUNT_SNAPSHOT_FAILURE_TTL_MS)) return;
@@ -1144,7 +1160,7 @@ export async function refreshSubscriptionPoolCodexModels(
           .then(raw => new Map(mapCodexModelsToCatalog(JSON.parse(raw)).map(model => [model.id, model])))
           .catch(() => new Map<string, CatalogModel>());
         if (!isCurrent()) return;
-        state.codexModels.set(id, { auth, models: mapCodexAppServerModelsToCatalog(models).map(model => {
+        state.codexModels.set(id, { auth, accountKey: account.accountKey, models: mapCodexAppServerModelsToCatalog(models).map(model => {
           const known = cached.get(model.id);
           if (!known) return model;
           return { ...model,
@@ -1162,8 +1178,10 @@ export async function refreshSubscriptionPoolCodexModels(
         // Failure is retryable evidence, not an authoritative empty list. Only
         // this same login may retain its last complete list while recovery runs.
         if (isCurrent()) {
-          const sameLogin = previous?.auth === auth || (auth.identity && previous?.auth.identity === auth.identity);
-          state.codexModels.set(id, { auth, models: sameLogin ? previous?.models ?? [] : [], failedAt: Date.now() });
+          const sameLogin = previous?.auth === auth || (!!auth.identity && previous?.auth.identity === auth.identity
+            && (!previous.accountKey || !account.accountKey || previous.accountKey === account.accountKey));
+          state.codexModels.set(id, { auth, accountKey: account.accountKey ?? (sameLogin ? previous?.accountKey : undefined),
+            models: sameLogin ? previous?.models ?? [] : [], failedAt: Date.now() });
           log.warn('subscription account model read failed', {
             accountId: id, error: error instanceof Error ? error.name : typeof error,
           });
@@ -1198,10 +1216,16 @@ export function readSubscriptionPoolCodexModels(
     if (disconnectedFor(found.pool, 'openai', account.id)) continue;
     if ((account.paused && !historical.has(account.id)) || readLegacyCodexProviderId(account.id)) continue;
     if ([...state.logins].some(([key, login]) => key.startsWith('openai:') && login.accountId === account.id)) continue;
-    const auth = state.cache.get(keyOf('openai', account.id))?.auth;
+    if (account.id === 'default' && !defaultAccountBound('openai')) continue;
+    const key = keyOf('openai', account.id);
+    const cached = state.cache.get(key);
+    const auth = cached?.auth;
     const snapshot = state.codexModels.get(account.id);
-    if (!auth?.authenticated || !snapshot || !(snapshot.auth === auth
-      || (!!auth.identity && snapshot.auth.identity === auth.identity))) continue;
+    // A transient read only preserves catalog membership. Connection status,
+    // allocation, and native authentication still use the current account read.
+    if (!snapshot || state.invalidated.has(key) || (!cached?.unavailable
+      && (!auth?.authenticated || !(snapshot.auth === auth
+        || (!!auth.identity && snapshot.auth.identity === auth.identity))))) continue;
     for (const model of snapshot.models) if (!models.has(model.id)) models.set(model.id, model);
   }
   const next = [...models.values()];

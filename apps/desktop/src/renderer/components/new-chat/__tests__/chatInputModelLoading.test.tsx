@@ -292,6 +292,24 @@ it.each(['removed-source', 'removed-model'])('sends the first message through ho
   expect(h.confirm).not.toHaveBeenCalled();
 });
 
+// Unit regression: a temporary account read failure previously disabled the
+// real composer's Send button even for an unchanged, saved local Codex route.
+it.each([true, false])('dispatches only a temporarily unreadable saved OpenAI route (%s)', async (unreadable) => {
+  const route = { agentKind: 'codex' as const, model: 'gpt-6', providerId: 'openai', effort: null, fastMode: false };
+  h.localProviders = [{ ...sshNativeCodexProvider([sshModel(route.model)]), connected: false,
+    removed: true, subscriptionAccountPool: 'openai',
+    ...(unreadable ? { subscriptionReadUnavailable: true as const } : {}) }];
+  const onSend = vi.fn().mockResolvedValue(true);
+  render(<ChatInput {...props} deviceLinkDeviceId={null} initialModel={route.model}
+    initialProviderId={route.providerId} runtimeEffective={route} onSend={onSend} />);
+  await act(async () => { h.editor!.commands.setContent('<p>Continue on the same account</p>'); });
+  const send = screen.getByRole('button', { name: 'newChat.sendButton.send' }) as HTMLButtonElement;
+  expect(send.disabled).toBe(!unreadable);
+  await act(async () => { fireEvent.click(send); });
+  if (unreadable) expect(onSend.mock.calls[0]?.[6]).toMatchObject({ providerId: 'openai' });
+  else expect(onSend).not.toHaveBeenCalled();
+});
+
 it.each([false, undefined])('keeps disconnected ordinary sessions blocked without a host recovery offer (%s)', async (allowBaselineRecovery) => {
   const onSend = vi.fn();
   const route = { agentKind: 'codex' as const, model: 'retired-model', providerId: 'removed', effort: null, fastMode: false };

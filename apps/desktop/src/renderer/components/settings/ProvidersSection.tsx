@@ -2811,8 +2811,12 @@ export function ProvidersSection() {
   const visibleProviders = useMemo(() => {
     const rows: ProviderView[] = [];
     for (const p of providers) {
+      // A configured OpenAI pool with an inconclusive read still needs an
+      // account management entry, even if a legacy removal preference remains.
+      const unreadableOpenAiPool = p.id === 'openai' && p.subscriptionAccountPool === 'openai'
+        && p.subscriptionReadUnavailable === true;
       // Existing shares still need their original, selectively revocable management entry.
-      if (p.removed || (p.subscriptionPoolAlias && !ownedShares.get(null)?.has(p.id))) continue;
+      if ((p.removed && !unreadableOpenAiPool) || (p.subscriptionPoolAlias && !ownedShares.get(null)?.has(p.id))) continue;
       if (p.source === 'builtin') {
         // reconnect-required 视同占行:凭证失效 ≠ 用户断开,重连入口必须保留。
         // OpenAI 图像 key 与 ChatGPT OAuth 两套凭证解耦:imageModels 已声明时,
@@ -2821,6 +2825,7 @@ export function ProvidersSection() {
         if (
           p.id === 'xd' ||
           p.connected ||
+          unreadableOpenAiPool ||
           // A provider created for subscription accounts stays listed while signed out, so its
           // accounts can be signed in again or the provider deleted (2026-11-13).
           !!p.subscriptionPool ||

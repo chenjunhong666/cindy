@@ -94,6 +94,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { setRemoteReceiptDisplayReady } from '@/lib/sessionAttentionStore';
 import { shortSessionId } from '@/lib/sessionId';
 import { ChatInput, type SessionModelPick } from '@/components/new-chat/ChatInput';
+import { isUnreadableSavedOpenAiRoute } from '@/components/new-chat/sourceSwitch';
 import { PluginUiSlot, usePluginUiHas } from '@/cindy-brain/PluginUiContributions';
 import {
   SessionSubscriptionAccountProvider,
@@ -4346,6 +4347,13 @@ function CCAgentSessionContent({
       const authCatalogDeviceId = deliveryMode !== 'steer' && agentSwitchIntent?.agentDeviceId !== undefined
         ? modelCatalogKey(agentSwitchIntent.agentDeviceId ?? undefined, controlledModelRoute.catalogHostDeviceId)
         : catalogDeviceId;
+      const verifySubscriptionOnSend = !!session && !remoteDeviceId && !authCatalogDeviceId &&
+        !session.remoteHostId && !session.runtimePending && !agentSwitchIntent &&
+        !opts?.builtInSkillIntent && !!session.workingDir && session.status !== 'archived' &&
+        isUnreadableSavedOpenAiRoute(localProviders,
+          { agentKind: authAgentKind, model: model ?? '', providerId: opts?.providerId },
+          session.runtimeEffective ?? { agentKind: dbToMakerAgentKind(session.agentKind),
+            model: session.model, providerId: session.providerId });
       const passesVendorAuthGate = async () => (await vendorAuthGate.checkAndConfirm(authVendor, {
         ...(authCatalogDeviceId ? { deviceId: authCatalogDeviceId } : {}),
         // 已建会话:suspended 来源计入(停用不打断运行中会话,门禁只看凭证连接态,
@@ -4361,11 +4369,11 @@ function CCAgentSessionContent({
       // 归档任务也先查,避免认证拒绝后仍留下自动取消归档的副作用。
       const deferVendorAuthGate = Boolean(session?.workingDir) && !opts?.builtInSkillIntent &&
         deliveryMode !== 'steer' && session?.status !== 'archived';
-      if (!remoteDeviceId && !recoveringBaseline && !deferVendorAuthGate) {
+      if (!remoteDeviceId && !recoveringBaseline && !verifySubscriptionOnSend && !deferVendorAuthGate) {
         if (!(await passesVendorAuthGate())) return false;
       }
       const vendorAuthBeforeEnqueue =
-        !remoteDeviceId && !recoveringBaseline && deferVendorAuthGate ? passesVendorAuthGate : undefined;
+        !remoteDeviceId && !recoveringBaseline && !verifySubscriptionOnSend && deferVendorAuthGate ? passesVendorAuthGate : undefined;
 
       if (opts?.beforeEnqueue && !(await opts.beforeEnqueue())) return false;
       // Popover open → prevent re-entry
@@ -4563,6 +4571,7 @@ function CCAgentSessionContent({
       readOnly,
       t,
       vendorAuthGate,
+      localProviders,
       displayAgentKind,
       agentSwitchIntent,
       confirmRebalance,

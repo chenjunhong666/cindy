@@ -189,6 +189,20 @@ export {
  * (providers 首帧未就绪,避免闪断开态)。sessionId(排除草稿)/ deviceLinkDeviceId
  * (排除远程会话,其连接态在被控端)的 scoping 由调用方叠加。
  */
+/** A read error can defer the UI preflight for the saved route, never authorize a new one. */
+export function isUnreadableSavedOpenAiRoute(
+  providers: readonly ProviderView[],
+  selected: { agentKind: AgentKind | null; model: string; providerId: string | null | undefined },
+  saved: { agentKind: AgentKind | null; model: string | null | undefined; providerId: string | null | undefined },
+): boolean {
+  return selected.agentKind === 'codex' && saved.agentKind === 'codex' &&
+    selected.providerId === 'openai' && saved.providerId === 'openai' &&
+    !!selected.model && selected.model === saved.model &&
+    providers.some(provider => provider.id === 'openai' &&
+      provider.subscriptionReadUnavailable === true &&
+      (!provider.removed || provider.subscriptionAccountPool === 'openai'));
+}
+
 export function isSelectedSourceDisconnected(args: {
   providers: ProviderView[];
   agent: AgentKind | null;

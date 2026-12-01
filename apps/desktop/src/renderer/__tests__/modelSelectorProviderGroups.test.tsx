@@ -443,6 +443,23 @@ describe('model selector display identity during switches', () => {
     expect(trigger().textContent).toContain('GPT-6');
   });
 
+  // Unit regression: the task selector receives an unreadable OpenAI subscription as
+  // disconnected plus subscriptionReadUnavailable. Missing catalog coverage below
+  // does not cover the provider still present with a transient account read failure.
+  it('distinguishes a temporary OpenAI status read failure from a confirmed disconnect', () => {
+    const onReconnectSource = vi.fn();
+    providersRef.providers = [{ ...provider, connected: false, subscriptionReadUnavailable: true }];
+    const { rerender } = render(<ModelSelector remoteAgent={undefined} {...props}
+      sourceDisconnected onReconnectSource={onReconnectSource} />);
+    expect(trigger().textContent).not.toContain('已断开');
+    expect(trigger().textContent).toContain('subscriptionAccounts.unavailable');
+
+    providersRef.providers = [{ ...provider, connected: false }];
+    rerender(<ModelSelector remoteAgent={undefined} {...props}
+      sourceDisconnected onReconnectSource={onReconnectSource} />);
+    expect(trigger().textContent).toContain('已断开');
+  });
+
   it('retains the selected name when discovery loses the catalog, then accepts updated names', () => {
     providersRef.providers = [provider];
     const { rerender } = render(<ModelSelector remoteAgent={undefined} {...props} switching />);
